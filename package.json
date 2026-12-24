@@ -4,11 +4,11 @@
   "description": "北洛API provider for Magpie, with model discovery and daily check-in rewards.",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/cfss5947-blip/magpie-beiluoxi.git"
+    "url": "git+https://github.com/Hal-Wang17/magpie-beiluoxi.git"
   },
-  "homepage": "https://github.com/cfss5947-blip/magpie-beiluoxi#readme",
+  "homepage": "https://github.com/Hal-Wang17/magpie-beiluoxi#readme",
   "bugs": {
-    "url": "https://github.com/cfss5947-blip/magpie-beiluoxi/issues"
+    "url": "https://github.com/Hal-Wang17/magpie-beiluoxi/issues"
   },
   "type": "module",
   "main": "./index.mjs",

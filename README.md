@@ -29,7 +29,7 @@
 在插件管理中选择从 GitHub 安装，填入本仓库地址：
 
 ```text
-https://github.com/cfss5947-blip/magpie-beiluoxi
+https://github.com/Hal-Wang17/magpie-beiluoxi
 ```
 
 安装完成后，在供应商列表添加“北洛API”，选择登录方式。如果宿主版本没有 GitHub 安装入口，请使用下面的手动安装方法。
