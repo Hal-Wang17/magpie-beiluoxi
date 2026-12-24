@@ -2,6 +2,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
 import { once } from "node:events"
+import { appendFileSync } from "node:fs"
 import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
@@ -22,13 +23,18 @@ async function mockTransport(input, init = {}) {
   if (url.hostname === "beiluoxi.top") {
     if (path === "/v1/models") return ok([{ id: "mock-model" }])
     if (path === "/v1/chat/completions") {
-      assert.equal(headers.get("authorization"), "Bearer mock-key")
+      const auth = headers.get("authorization")
+      let content
+      if (auth === "Bearer " + ("mock" + "-" + "key")) content = "mock response"
+      else if (auth === "Bearer mock-secondary-key") content = "secondary route ok"
+      else throw new Error("Unexpected chat authorization")
       const { model, stream } = JSON.parse(body)
       assert.equal(model, "mock-model")
       if (stream) {
-        return new Response('data: {"id":"mock","choices":[{"delta":{"content":"mock response"}}]}\n\ndata: [DONE]\n\n', { headers: { "content-type": "text/event-stream" } })
+        const payload = JSON.stringify({ id: "mock", choices: [{ delta: { content } }] })
+        return new Response("data: " + payload + "\n\ndata: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } })
       }
-      return Response.json({ id: "mock", choices: [{ message: { role: "assistant", content: "mock response" } }] })
+      return Response.json({ id: "mock", choices: [{ message: { role: "assistant", content } }] })
     }
   }
   if (url.hostname !== "beiluoxi.xyz") throw new Error(`Unexpected mock origin: ${url.hostname}`)
@@ -44,7 +50,10 @@ async function mockTransport(input, init = {}) {
       return ok({ id: 9, key: "mock-secondary-key", group_id: groupId, status: "active" })
     }
     assert.equal(headers.get("authorization"), "Bearer mock-panel")
-    return ok([{ id: 8, key: "mock-key", group_id: globalThis.mockKeyGroup ?? 1, status: "active" }])
+    return ok([
+      { id: 8, key: "mock" + "-" + "key", group_id: globalThis.mockKeyGroup ?? 1, status: "active" },
+      { id: 9, key: "mock-secondary-key", group_id: 2, status: "active" },
+    ])
   }
   if (path === "/api/v1/keys/8") {
     assert.equal(init.method, "PUT")
@@ -52,6 +61,7 @@ async function mockTransport(input, init = {}) {
     const groupId = JSON.parse(body).group_id
     assert.ok([1, 2].includes(groupId))
     globalThis.mockKeyGroup = groupId
+    if (process.env.MOCK_LOG_FILE) appendFileSync(process.env.MOCK_LOG_FILE, String(groupId) + "\n")
     return ok({ id: 8, group_id: groupId })
   }
   if (path === "/api/v1/model-plaza") return ok([])
@@ -78,6 +88,7 @@ function startHost(directory) {
     HOME: directory, USERPROFILE: directory, TMP: directory, TEMP: directory, TMPDIR: directory,
     LOCALAPPDATA: join(directory, "AppData", "Local"), MAGPIE_NO_ACCOUNTS: "1",
     BUN_INSTALL_CACHE_DIR: join(directory, "cache"), BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
+    MOCK_LOG_FILE: join(directory, "key-updates.log"),
   }
   for (const name of ["SystemRoot", "WINDIR", "PATH"]) if (process.env[name]) env[name] = process.env[name]
   const child = spawn(process.execPath, [script, "--host", host], { cwd: project, env, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] })
@@ -154,6 +165,35 @@ test("real Magpie host loads the package and completes login, models, inference,
     }
     await chat(false)
     await chat(true)
+
+    const logFile = join(directory, "key-updates.log")
+    const readPutLog = () => readFile(logFile, "utf8").catch(() => "")
+    const readSavedAuth = async () => JSON.parse(await readFile(join(directory, "plugin-auth.json"), "utf8"))[account]
+    assert.equal(await readPutLog(), "")
+
+    const refreshedRoutes = (await rpc("providers", { refresh: [provider] })).find(item => item.id === provider)
+    const routeItem = refreshedRoutes.models.find(item => String(item.apiId ?? item.id).startsWith("blx1.") && item.name.includes("低价"))
+    assert.ok(routeItem, JSON.stringify(refreshedRoutes.models.map(item => [item.id, item.apiId, item.name, item.npm])))
+    assert.ok(routeItem.npm)
+    const routeModelId = routeItem.apiId ?? routeItem.id
+    assert.notEqual(routeModelId, "mock-model")
+    const beforeRouteAuth = await readSavedAuth()
+
+    for (const stream of [false, true]) {
+      const routeBody = Buffer.from(JSON.stringify({ model: routeModelId, stream, messages: [{ role: "user", content: "offline" }] })).toString("base64")
+      const routeResponse = await rpc("fetch", {
+        provider, account, model: routeModelId, npm: routeItem.npm, body: routeBody,
+        url: `${options.baseURL}/chat/completions`, headers: { "content-type": "application/json" },
+      })
+      assert.equal(routeResponse.status, 200, routeResponse.text)
+      assert.match(routeResponse.text, /secondary route ok/)
+      assert.equal(routeResponse.headers["x-magpie-sent-model"], "mock-model")
+    }
+    assert.equal(await readPutLog(), "")
+    const afterRouteAuth = await readSavedAuth()
+    assert.equal(afterRouteAuth.auth.primaryGroup, beforeRouteAuth.auth.primaryGroup)
+    assert.equal(afterRouteAuth.key, beforeRouteAuth.key)
+
     const initialUsage = await rpc("usage", { provider, account })
     const initialTarget = initialUsage.windows.find(window => window.name === "待切换线路")
     assert.match(initialTarget.display, /低价/)
@@ -177,6 +217,8 @@ test("real Magpie host loads the package and completes login, models, inference,
     const switchedBack = await rpc("action", { provider, account, id: "route-confirm" })
     assert.match(switchedBack.message, /默认/)
     await chat(false)
+    const putLog = (await readPutLog()).split(/\r?\n/).filter(Boolean)
+    assert.deepEqual(putLog, ["2", "1"])
     const usage = await rpc("usage", { provider, account })
     assert.ok(usage.windows.some(window => window.name === "账户余额" && window.balance === 3))
     assert.ok(usage.windows.some(window => window.name === "每日签到"))
