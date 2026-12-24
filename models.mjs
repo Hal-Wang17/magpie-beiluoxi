@@ -187,30 +187,17 @@ export function fallbackCatalog(baseUrl) {
   return catalog
 }
 
-export const GROUP_ROUTE_PREFIX = "blx1."
-
-export function groupRouteModelId(groupId, modelId) {
-  const group = Buffer.from(String(groupId), "utf8").toString("base64url")
-  const model = Buffer.from(String(modelId), "utf8").toString("base64url")
-  return `${GROUP_ROUTE_PREFIX}${group}.${model}`
-}
-
-export function parseGroupRouteModelId(value) {
-  if (typeof value !== "string" || !value.startsWith(GROUP_ROUTE_PREFIX)) return null
-  const match = value.slice(GROUP_ROUTE_PREFIX.length).match(/^([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)$/)
-  if (!match) return null
-  try {
-    const groupId = Buffer.from(match[1], "base64url").toString("utf8")
-    const modelId = Buffer.from(match[2], "base64url").toString("utf8")
-    return groupId && modelId ? { groupId, modelId } : null
-  } catch {
-    return null
-  }
+// v0.3.0 cached a separate model ID for each group. Never bill a stale selection on another route.
+export function isLegacyRouteModel(id) {
+  return typeof id === "string" && /^blx1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(id)
 }
 
 export function modelIdFromRequest(url, body) {
-  if (body?.model && typeof body.model === "string") return body.model
   const match = decodeURIComponent(url.pathname).match(/\/models\/(.+?):(streamGenerateContent|generateContent|countTokens)$/)
+  if ([body?.model, body?.request?.model, match?.[1]].some(isLegacyRouteModel)) {
+    throw new Error("北洛API 的线路模型已停用，请刷新模型列表并重新选择普通模型。")
+  }
+  if (body?.model && typeof body.model === "string") return body.model
   return match?.[1] ?? ""
 }
 

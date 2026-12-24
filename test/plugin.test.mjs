@@ -2,7 +2,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 import BeiluoxiPlugin from "../index.mjs"
-import { provisionGroups, inferenceUrl, candidateKeys, modelEntry, groupRouteModelId, parseGroupRouteModelId } from "../models.mjs"
+import { provisionGroups, inferenceUrl, candidateKeys, modelEntry } from "../models.mjs"
 import { claimRewards, parseLocalDay } from "../rewards.mjs"
 import { webSessions, sessionFromTokens, PWD_FIELD } from "../session.mjs"
 import { findCurrentKey, keyIsActive } from "../routing.mjs"
@@ -342,7 +342,7 @@ test("session parser rejects invalid refresh tokens and configuration has the ch
 test("package manifest exposes 北洛API as the Magpie display name", () => {
   const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"))
   assert.equal(pkg.name, "magpie-beiluoxi")
-  assert.equal(pkg.version, "0.3.0")
+  assert.equal(pkg.version, "0.3.1")
   assert.equal(pkg.magpie.name, "北洛API")
   assert.equal(pkg.repository.url, "git+https://github.com/Hal-Wang17/magpie-beiluoxi.git")
   assert.ok(pkg.files.includes("routing.mjs"))
@@ -435,6 +435,46 @@ function routeFixture({ modelError = false, id = 1 } = {}) {
     } } }, { fetch: (...args) => network.run(...args) }),
   }
 }
+
+test("refresh removes v0.3.0 route entries and keeps ordinary models, aliases and fallback state", async () => {
+  const fixture = routeFixture()
+  const plugin = await fixture.plugin
+  assert.ok(!plugin.auth.options.some(option => option.key === "show_group_routes"))
+  const legacyId = "blx1.Mg.Z3B0LTUuMg"
+  const configured = { models: {
+    [legacyId]: { name: "old group" },
+    old: { id: legacyId },
+    oldAlias: { api: { id: legacyId } },
+    custom: { id: "blx1.custom", api: { id: "gpt-5.2" } },
+  } }
+  const listed = await plugin.provider.models(configured, { auth: fixture.record() })
+  assert.equal(configured.models, listed)
+  assert.deepEqual(Object.keys(listed).sort(), ["custom", "gpt-5.2"])
+  assert.equal(listed["gpt-5.2"].name.includes(" · "), false)
+
+  const offline = await BeiluoxiPlugin({}, { fetch: async () => { throw new Error("offline") } })
+  const cached = await offline.provider.models({ models: { [legacyId]: {} } }, { auth: fixture.record() })
+  assert.deepEqual(Object.keys(cached), ["gpt-5.2"])
+  assert.equal(cached[Symbol.for("magpie.fellBack")], true)
+})
+
+test("stale route selections fail locally before any model call or group change", async () => {
+  const fixture = routeFixture()
+  const plugin = await fixture.plugin
+  const loader = await plugin.auth.loader(fixture.record)
+  const legacyId = "blx1.Mg.Z3B0LTUuMg"
+  const chatUrl = "https://beiluoxi.top/v1/chat/completions"
+  const body = JSON.stringify({ model: legacyId })
+  const expected = /线路模型已停用.*刷新模型列表/
+  await assert.rejects(loader.fetch(chatUrl, { body }), expected)
+  await assert.rejects(loader.fetch(chatUrl, { body: Buffer.from(body) }), expected)
+  await assert.rejects(loader.fetch(new Request(chatUrl, { method: "POST", body })), expected)
+  await assert.rejects(loader.fetch(chatUrl, { body: JSON.stringify({ request: { model: legacyId } }) }), expected)
+  const geminiUrl = "https://beiluoxi.top/v1beta/models/blx1%2EMg%2EZ3B0LTUuMg:streamGenerateContent?alt=sse"
+  await assert.rejects(loader.fetch(geminiUrl, { body: JSON.stringify({ model: "gpt-5.2" }) }), expected)
+  assert.deepEqual(fixture.network.calls, [])
+  assert.deepEqual(fixture.updates, [])
+})
 
 test("group selection cycles and confirmation updates only the active API key", async () => {
   const fixture = routeFixture()
@@ -593,259 +633,4 @@ test("missing alternatives and API-key-only sessions have a web management fallb
   assert.ok(keyUsage.windows.some(window => window.name === "分组线路"))
   const fallback = await plugin.auth.action(async () => keyOnly, {}, { id: "route-select" })
   assert.equal(fallback.url, "https://beiluoxi.xyz/keys")
-})
-async function groupRouteFixture(accountId, pluginOptions) {
-  const groupOneSecret = "mock" + "-" + "key"
-  const groupTwoSecret = "mock-secondary-key"
-  const calls = []
-  let completionStatus = 200
-  const initialRoutes = {
-    primaryGroup: 1,
-    groups: [
-      { id: 1, name: "默认", rate_multiplier: 1 },
-      { id: 2, name: "低价", rate_multiplier: 0.5 },
-      { id: 3, name: "无密钥组", rate_multiplier: 2 },
-    ],
-    groupKeys: { "1": groupOneSecret, "2": groupTwoSecret },
-    modelGroups: {},
-    plaza: {},
-  }
-  let record = {
-    key: groupOneSecret,
-    accountId,
-    auth: { userId: accountId, accountId, keyId: 8, routes: initialRoutes },
-  }
-  const run = async (input, init = {}) => {
-    const url = new URL(String(input instanceof Request ? input.url : input))
-    const method = String(init.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase()
-    const headers = new Headers(init.headers ?? (input instanceof Request ? input.headers : undefined))
-    const body = init.body ?? (input instanceof Request && method !== "GET" && method !== "HEAD" ? await input.clone().text() : undefined)
-    calls.push({ url: url.href, path: url.pathname, method, headers, body })
-    if (url.origin === "https://beiluoxi.top" && url.pathname === "/v1/models") {
-      const authorization = headers.get("authorization")
-      if (authorization === `Bearer ${groupOneSecret}`) return ok([{ id: "gpt-a" }, { id: "shared-m" }])
-      if (authorization === `Bearer ${groupTwoSecret}`) return ok([{ id: "shared-m" }, { id: "gemini-2.5-pro" }])
-      throw new Error("Unexpected models authorization")
-    }
-    if (url.origin === "https://beiluoxi.top") {
-      if (url.pathname.includes("chat/completions") && completionStatus !== 200) {
-        return Response.json({ error: "mock upstream failure" }, { status: completionStatus })
-      }
-      return Response.json({ id: "mock", choices: [{ message: { role: "assistant", content: "ok" } }] })
-    }
-    throw new Error(`Unexpected request ${url.href}`)
-  }
-  const input = {
-    ...pluginOptions,
-    client: {
-      auth: {
-        lock: async (_request, fn) => { await fn(record) },
-        set: async ({ body }) => { record = body },
-      },
-    },
-  }
-  return {
-    groupOneSecret,
-    groupTwoSecret,
-    upstreamCalls: () => calls.filter(item => item.url.startsWith("https://beiluoxi.top") && item.path !== "/v1/models"),
-    setCompletionStatus(value) { completionStatus = value },
-    record: () => record,
-    plugin: await BeiluoxiPlugin(input, { fetch: run }),
-  }
-}
-
-test("group route model IDs round-trip and reject malformed values", () => {
-  const pairs = [
-    [1, "gpt-5.2"],
-    ["2", "claude-3.5/sonnet:beta"],
-    [12, "模型 A/测试:1"],
-  ]
-  for (const [gid, modelId] of pairs) {
-    const encoded = groupRouteModelId(gid, modelId)
-    assert.ok(encoded.startsWith("blx1."))
-    assert.equal(encoded.includes("/"), false)
-    assert.equal(encoded.includes("+"), false)
-    assert.equal(encoded.includes("="), false)
-    assert.deepEqual(parseGroupRouteModelId(encoded), { groupId: String(gid), modelId })
-  }
-  for (const bad of ["", "gpt-5.2", "blx1.", "blx1.!!!.???", "blx1..abc", null, undefined, 42]) {
-    assert.equal(parseGroupRouteModelId(bad), null)
-  }
-})
-
-test("model catalog lists per-group route entries and honors show_group_routes", async () => {
-  const fixture = await groupRouteFixture("route-user-list-1")
-  const listed = await fixture.plugin.auth.models("beiluoxi", { auth: fixture.record() })
-  const groupOneShared = groupRouteModelId("1", "shared-m")
-  const groupOneGpt = groupRouteModelId("1", "gpt-a")
-  const groupTwoShared = groupRouteModelId("2", "shared-m")
-  assert.ok(listed[groupOneShared])
-  assert.ok(listed[groupOneGpt])
-  assert.ok(listed[groupTwoShared])
-  assert.equal(listed[groupRouteModelId("2", "gpt-a")], undefined)
-  assert.equal(listed[groupRouteModelId("3", "shared-m")], undefined)
-  assert.ok(listed["gpt-a"])
-  assert.ok(listed["shared-m"])
-
-  const entry = listed[groupTwoShared]
-  assert.equal(entry.id, groupTwoShared)
-  assert.equal(entry.api.id, groupTwoShared)
-  assert.ok(entry.api.npm)
-  assert.equal(entry.name, "shared-m · 低价")
-  assert.equal(entry.rate, 0.5)
-
-  const offFixture = await groupRouteFixture("route-user-list-off", {
-    magpie: { option: (_provider, name) => name === "show_group_routes" ? false : undefined },
-  })
-  const offListed = await offFixture.plugin.auth.models("beiluoxi", { auth: offFixture.record() })
-  assert.ok(offListed["gpt-a"])
-  assert.ok(offListed["shared-m"])
-  assert.equal(Object.keys(offListed).some(key => key.startsWith("blx1.")), false)
-})
-
-test("provider.models removes stale route entries and preserves custom models", async () => {
-  const fixture = await groupRouteFixture("route-user-merge-1")
-  const staleId = groupRouteModelId("9", "stale-model")
-  const given = {
-    id: "beiluoxi",
-    models: {
-      [staleId]: { id: "stale-model", name: "stale" },
-      custom: { id: "custom", name: "custom" },
-    },
-  }
-  const result = await fixture.plugin.provider.models(given, { auth: fixture.record() })
-  assert.equal(result, given.models)
-  assert.equal(given.models[staleId], undefined)
-  assert.deepEqual(given.models.custom, { id: "custom", name: "custom" })
-  assert.ok(given.models[groupRouteModelId("2", "shared-m")])
-})
-
-test("loader routes requests by group key without mutating group bindings or retrying across groups", async () => {
-  const fixture = await groupRouteFixture("route-user-fetch-1")
-  await fixture.plugin.auth.models("beiluoxi", { auth: fixture.record() })
-  assert.deepEqual(fixture.record().auth.routes.groupModels["2"], ["shared-m", "gemini-2.5-pro"])
-  const loader = await fixture.plugin.auth.loader(async () => fixture.record())
-  assert.equal(loader.baseURL, "https://beiluoxi.top/v1")
-  const groupTwoSecret = fixture.groupTwoSecret
-
-  const openAiRoute = groupRouteModelId("2", "shared-m")
-  const beforeOpenAi = fixture.upstreamCalls().length
-  const openAi = await loader.fetch("https://beiluoxi.top/v1/chat/completions", {
-    method: "POST",
-    headers: { "content-type": "application/json", authorization: "Bearer wrong-key", "x-api-key": "wrong-key" },
-    body: JSON.stringify({ model: openAiRoute, stream: false, messages: [{ role: "user", content: "hi" }] }),
-  })
-  assert.equal(openAi.status, 200)
-  assert.equal(openAi.headers.get("x-magpie-sent-model"), "shared-m")
-  const openAiCalls = fixture.upstreamCalls().slice(beforeOpenAi)
-  assert.equal(openAiCalls.length, 1)
-  assert.equal(openAiCalls[0].path, "/v1/chat/completions")
-  assert.equal(openAiCalls[0].headers.get("authorization"), `Bearer ${groupTwoSecret}`)
-  assert.equal(openAiCalls[0].headers.get("x-api-key"), null)
-  assert.equal(JSON.parse(openAiCalls[0].body).model, "shared-m")
-
-  const beforeClaude = fixture.upstreamCalls().length
-  const claude = await loader.fetch("https://beiluoxi.top/messages", {
-    method: "POST",
-    headers: { "content-type": "application/json", authorization: "Bearer wrong-key" },
-    body: JSON.stringify({ model: openAiRoute, max_tokens: 16, messages: [{ role: "user", content: "hi" }] }),
-  })
-  assert.equal(claude.status, 200)
-  assert.equal(claude.headers.get("x-magpie-sent-model"), "shared-m")
-  const claudeCalls = fixture.upstreamCalls().slice(beforeClaude)
-  assert.equal(claudeCalls.length, 1)
-  assert.equal(claudeCalls[0].path, "/v1/messages")
-  assert.equal(claudeCalls[0].headers.get("x-api-key"), groupTwoSecret)
-  assert.equal(claudeCalls[0].headers.get("authorization"), `Bearer ${groupTwoSecret}`)
-  assert.ok(claudeCalls[0].headers.get("anthropic-version"))
-  assert.equal(JSON.parse(claudeCalls[0].body).model, "shared-m")
-
-  const geminiRoute = groupRouteModelId("2", "gemini-2.5-pro")
-  const beforeGemini = fixture.upstreamCalls().length
-  const gemini = await loader.fetch(`https://beiluoxi.top/v1/models/${geminiRoute}:streamGenerateContent?alt=sse`, {
-    method: "POST",
-    headers: { "content-type": "application/json", "x-goog-api-key": "wrong-key" },
-    body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "hi" }] }] }),
-  })
-  assert.equal(gemini.status, 200)
-  assert.equal(gemini.headers.get("x-magpie-sent-model"), "gemini-2.5-pro")
-  const geminiCalls = fixture.upstreamCalls().slice(beforeGemini)
-  assert.equal(geminiCalls.length, 1)
-  assert.equal(geminiCalls[0].path, "/v1beta/models/gemini-2.5-pro:streamGenerateContent")
-  assert.equal(new URL(geminiCalls[0].url).searchParams.get("alt"), "sse")
-  assert.equal(geminiCalls[0].headers.get("x-goog-api-key"), groupTwoSecret)
-  assert.equal(geminiCalls[0].headers.get("authorization"), `Bearer ${groupTwoSecret}`)
-  assert.match(geminiCalls[0].headers.get("accept") ?? "", /text\/event-stream/)
-
-  for (const status of [401, 403, 404]) {
-    fixture.setCompletionStatus(status)
-    const before = fixture.upstreamCalls().length
-    const failed = await loader.fetch("https://beiluoxi.top/v1/chat/completions", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ model: openAiRoute, messages: [] }),
-    })
-    assert.equal(failed.status, status)
-    const attempts = fixture.upstreamCalls().slice(before)
-    assert.equal(attempts.length, 1)
-    assert.equal(attempts[0].headers.get("authorization"), `Bearer ${groupTwoSecret}`)
-  }
-  fixture.setCompletionStatus(200)
-
-  const beforeReject = fixture.upstreamCalls().length
-  await assert.rejects(
-    () => loader.fetch("https://beiluoxi.top/v1/chat/completions", {
-      method: "POST",
-      body: JSON.stringify({ model: groupRouteModelId("2", "gpt-a"), messages: [] }),
-    }),
-    /该分组线路不支持所选模型/,
-  )
-  assert.equal(fixture.upstreamCalls().length, beforeReject)
-  assert.equal(fixture.record().auth.routes.primaryGroup, 1)
-  assert.equal(fixture.record().key, fixture.groupOneSecret)
-})
-
-test("loader rejects routes for groups without a saved API key before any upstream call", async () => {
-  const missingKeySecret = "mock" + "-" + "key"
-  let record = {
-    key: missingKeySecret,
-    accountId: "route-user-missing-key",
-    auth: {
-      userId: "route-user-missing-key",
-      routes: {
-        primaryGroup: 1,
-        groups: [
-          { id: 1, name: "默认" },
-          { id: 4, name: "缺钥组" },
-        ],
-        groupKeys: { "1": missingKeySecret },
-        groupModels: { "1": ["gpt-a"], "4": ["gpt-a"] },
-        modelGroups: { "gpt-a": ["1", "4"] },
-        plaza: {},
-      },
-    },
-  }
-  const upstreamCalls = []
-  const run = async (input, init = {}) => {
-    const url = String(input instanceof Request ? input.url : input)
-    upstreamCalls.push(url)
-    return Response.json({ id: "mock", choices: [] })
-  }
-  const plugin = await BeiluoxiPlugin({
-    client: {
-      auth: {
-        lock: async (_request, fn) => { await fn(record) },
-        set: async ({ body }) => { record = body },
-      },
-    },
-  }, { fetch: run })
-  const loader = await plugin.auth.loader(async () => record)
-  await assert.rejects(
-    () => loader.fetch("https://beiluoxi.top/v1/chat/completions", {
-      method: "POST",
-      body: JSON.stringify({ model: groupRouteModelId("4", "gpt-a"), messages: [] }),
-    }),
-    /该分组没有可用的 API Key/,
-  )
-  assert.equal(upstreamCalls.length, 0)
 })

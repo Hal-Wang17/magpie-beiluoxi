@@ -9,8 +9,8 @@ import {
 import { openBrowserSession } from "./browser.mjs"
 import { claimRewards, rewardMessage, statusMessage } from "./rewards.mjs"
 import {
-  GROUP_ROUTE_PREFIX, MODEL_SPECS, candidateKeys, groupRouteModelId, inferenceUrl,
-  modelEntry, modelIdFromRequest, parseGroupRouteModelId, provisionGroups,
+  MODEL_SPECS, candidateKeys, inferenceUrl, isLegacyRouteModel,
+  modelEntry, modelIdFromRequest, provisionGroups,
 } from "./models.mjs"
 import {
   findCurrentKey, groupId, groupName, keyGroupId, keyId, keyTail, selectGroupKeys,
@@ -159,7 +159,6 @@ export const BeiluoxiPlugin = async (input, options = {}) => {
       .sort((a, b) => Number(groupId(b) === primaryId) - Number(groupId(a) === primaryId))
     const allCatalog = new Map(Object.entries(route.plaza ?? {}))
     const candidates = {}
-    const groupModels = {}
     let firstError
 
     if (!availableGroups.length) {
@@ -174,14 +173,13 @@ export const BeiluoxiPlugin = async (input, options = {}) => {
         let listed
         try { listed = await api.models(route.groupKeys[id], signal) }
         catch (error) { firstError ??= error; continue }
-        groupModels[id] = [...new Set(listed.map(model => model.id))]
         for (const model of listed) {
           allCatalog.set(model.id, model)
           ;(candidates[model.id] ??= []).push(id)
         }
         const matching = Object.values(route.plaza ?? {}).filter(entry => String(entry.groupId ?? "") === id)
-        const plazaModels = matching.length ? matching : Object.values(route.plaza ?? {}).filter(entry => entry.platform === group.platform)
-        for (const model of plazaModels) (candidates[model.id] ??= []).push(id)
+        const groupModels = matching.length ? matching : Object.values(route.plaza ?? {}).filter(entry => entry.platform === group.platform)
+        for (const model of groupModels) (candidates[model.id] ??= []).push(id)
       }
       for (const [id, list] of Object.entries(candidates)) candidates[id] = [...new Set(list)]
       if (!Object.keys(candidates).length && firstError) throw firstError
@@ -193,47 +191,8 @@ export const BeiluoxiPlugin = async (input, options = {}) => {
     }
     return {
       models: result,
-      route: { ...route, modelGroups: candidates, groupModels, plaza: Object.fromEntries(allCatalog) },
+      route: { ...route, modelGroups: candidates, plaza: Object.fromEntries(allCatalog) },
     }
-  }
-
-  function shortGroupLabel(group) {
-    const label = groupName(group).replace(/[\p{Cc}\p{Cf}]/gu, "").replace(/\s+/g, " ").trim()
-    const clean = Array.from(label).slice(0, 16).join("")
-    return clean || String(group.id)
-  }
-
-  function groupServesModel(route, gid, modelId) {
-    const knownModels = route.groupModels?.[gid]
-    if (Array.isArray(knownModels)) return knownModels.includes(modelId)
-    const knownGroups = route.modelGroups?.[modelId]
-    return Array.isArray(knownGroups) && knownGroups.includes(gid)
-  }
-
-  function withGroupRoutes(result, route) {
-    const clean = {}
-    for (const [key, value] of Object.entries(result ?? {})) {
-      if (!key.startsWith(GROUP_ROUTE_PREFIX)) clean[key] = value
-    }
-    for (const symbol of Object.getOwnPropertySymbols(result ?? {})) clean[symbol] = result[symbol]
-    if (!flag("show_group_routes", "showGroupRoutes", true)) return clean
-    const baseEntries = Object.entries(clean)
-    for (const group of route?.groups ?? []) {
-      const gid = String(group.id)
-      const key = route?.groupKeys?.[gid]
-      if (typeof key !== "string" || !key) continue
-      const label = shortGroupLabel(group)
-      for (const [, base] of baseEntries) {
-        if (!base?.id || !groupServesModel(route, gid, base.id)) continue
-        const routeId = groupRouteModelId(gid, base.id)
-        const rate = Number(group.rate_multiplier)
-        const entry = { ...base, id: routeId, name: `${base.name} · ${label}`, api: { ...base.api, id: routeId } }
-        if (Number.isFinite(rate) && rate > 0) entry.rate = rate
-        else delete entry.rate
-        clean[routeId] = entry
-      }
-    }
-    return clean
   }
 
   async function groupSnapshot(record, signal, preferredKeyId) {
@@ -484,7 +443,7 @@ export const BeiluoxiPlugin = async (input, options = {}) => {
         if (!route) route = { groups: [], groupKeys: {}, modelGroups: {}, plaza: {} }
         const directory = await modelDirectory(current, route, signal)
         await persist(current, { route: directory.route })
-        return withGroupRoutes(directory.models, directory.route)
+        return directory.models
       })
     } catch (error) {
       const previous = await loadRoutes(record)
@@ -493,62 +452,8 @@ export const BeiluoxiPlugin = async (input, options = {}) => {
         const model = previous?.plaza?.[id]
         if (model) fallback[id] = modelEntry(model, baseUrl, previous.groups?.find(group => String(group.id) === groups[0]))
       }
-      return withGroupRoutes({ ...fallback, [Symbol.for("magpie.fellBack")]: true }, previous)
+      return { ...fallback, [Symbol.for("magpie.fellBack")]: true }
     }
-  }
-
-  function applyKeyHeaders(headers, url, key) {
-    headers.delete("authorization")
-    headers.delete("x-api-key")
-    headers.delete("x-goog-api-key")
-    if (/\/messages\/?$/.test(url.pathname)) {
-      headers.set("x-api-key", key)
-      headers.set("authorization", `Bearer ${key}`)
-      if (!headers.get("anthropic-version")) headers.set("anthropic-version", "2023-06-01")
-    } else if (/\/models\/.+:(?:streamGenerateContent|generateContent|countTokens)$/.test(url.pathname)) {
-      headers.set("x-goog-api-key", key)
-      headers.set("authorization", `Bearer ${key}`)
-      if (url.searchParams.get("alt") === "sse") headers.set("accept", "text/event-stream")
-    } else {
-      headers.set("authorization", `Bearer ${key}`)
-    }
-  }
-
-  async function fetchGroupRoute(originalUrl, source, parsed, headers, method, signal, current) {
-    const candidates = [parsed?.model, modelIdFromRequest(originalUrl, undefined), parsed?.request?.model]
-    let routeRef = null
-    for (const candidate of candidates) {
-      routeRef = parseGroupRouteModelId(candidate)
-      if (routeRef) break
-    }
-    if (!routeRef) return undefined
-    const savedRoute = (await loadRoutes(current)) ?? mergedOf(current).routes
-    const gid = String(routeRef.groupId)
-    const groupKey = savedRoute?.groupKeys?.[gid]
-    if (typeof groupKey !== "string" || !groupKey) {
-      throw new Error("该分组没有可用的 API Key，请刷新模型列表或重新登录北洛API")
-    }
-    if (!groupServesModel(savedRoute ?? {}, gid, routeRef.modelId)) {
-      throw new Error("该分组线路不支持所选模型或分组已变更，请刷新模型列表")
-    }
-    const url = inferenceUrl(originalUrl, baseUrl)
-    if (url.pathname.includes("/models/")) {
-      const encodedModel = routeRef.modelId.split("/").map(encodeURIComponent).join("/")
-      url.pathname = url.pathname.replace(/(\/models\/)([^:]+)(:)/, (_match, pre, _old, post) => pre + encodedModel + post)
-    }
-    let body = source
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      if (typeof parsed.model === "string") body = JSON.stringify({ ...parsed, model: routeRef.modelId })
-      else if (parsed.request && typeof parsed.request === "object" && typeof parsed.request.model === "string") {
-        body = JSON.stringify({ ...parsed, request: { ...parsed.request, model: routeRef.modelId } })
-      }
-    }
-    applyKeyHeaders(headers, url, groupKey)
-    headers.delete("content-length")
-    const response = await fetchImpl(url, { method, signal, headers, redirect: "manual", body })
-    const outHeaders = new Headers(response.headers)
-    outHeaders.set("x-magpie-sent-model", routeRef.modelId)
-    return new Response(response.body, { status: response.status, statusText: response.statusText, headers: outHeaders })
   }
 
   async function loader(getAuth) {
@@ -568,11 +473,13 @@ export const BeiluoxiPlugin = async (input, options = {}) => {
         const current = latest(await getAuth())
         const source = init.body ?? (request?.body ? await request.clone().text() : undefined)
         let parsed
-        if (typeof source === "string" && !headers.get("content-type")?.includes("multipart")) {
-          try { parsed = JSON.parse(source) } catch {}
+        if (source && !headers.get("content-type")?.includes("multipart")) {
+          const text = ArrayBuffer.isView(source) || source instanceof ArrayBuffer
+            ? new TextDecoder().decode(source) : source
+          if (typeof text === "string") {
+            try { parsed = JSON.parse(text) } catch {}
+          }
         }
-        const routed = await fetchGroupRoute(originalUrl, source, parsed, headers, init.method ?? request?.method ?? "POST", init.signal ?? request?.signal, current)
-        if (routed) return routed
         const modelId = modelIdFromRequest(originalUrl, parsed)
         const keys = candidateKeys(current, modelId)
         if (!keys.length) throw new Error("此模型没有可用的分组密钥，请刷新模型列表或重新登录北洛API")
@@ -580,8 +487,25 @@ export const BeiluoxiPlugin = async (input, options = {}) => {
         const method = init.method ?? request?.method ?? "POST"
         const settings = { ...init, method, signal: init.signal ?? request?.signal, headers, redirect: "manual", body: source }
         headers.delete("content-length")
+        if (/\/messages\/?$/.test(url.pathname)) {
+          headers.set("x-api-key", keys[0])
+          headers.set("authorization", `Bearer ${keys[0]}`)
+          if (!headers.get("anthropic-version")) headers.set("anthropic-version", "2023-06-01")
+        } else if (/\/models\/.+:(?:streamGenerateContent|generateContent|countTokens)$/.test(url.pathname)) {
+          headers.set("x-goog-api-key", keys[0])
+          headers.set("authorization", `Bearer ${keys[0]}`)
+          if (url.searchParams.get("alt") === "sse") headers.set("accept", "text/event-stream")
+        } else {
+          headers.set("authorization", `Bearer ${keys[0]}`)
+        }
         for (const key of keys) {
-          applyKeyHeaders(headers, url, key)
+          if (/\/messages\/?$/.test(url.pathname)) {
+            headers.set("x-api-key", key)
+            headers.set("authorization", `Bearer ${key}`)
+          } else if (/\/models\/.+:(?:streamGenerateContent|generateContent|countTokens)$/.test(url.pathname)) {
+            headers.set("x-goog-api-key", key)
+            headers.set("authorization", `Bearer ${key}`)
+          } else headers.set("authorization", `Bearer ${key}`)
           const response = await fetchImpl(url, settings)
           if (![401, 403, 404].includes(response.status)) return response
           if (key === keys.at(-1)) return response
@@ -724,7 +648,6 @@ export const BeiluoxiPlugin = async (input, options = {}) => {
       options: [
         { key: "auto_weekly_bonus", label: "自动领取七日签到奖励", description: "连续签到满七天后自动领取额外额度。领取后服务端会清零七日奖励进度。", default: true, placement: "top" },
         { key: "create_keys_on_login", label: "登录时补建分组密钥", description: "网页登录时为尚无可用密钥的分组自动创建 API Key，最多补建 8 个。", default: true },
-        { key: "show_group_routes", label: "模型列表显示分组线路", description: "在模型选择列表按“模型名 · 分组名”列出各分组线路，选中即使用该分组的密钥调用，不修改服务端 API Key 分组。", default: true },
       ],
       loader,
       models,
@@ -797,11 +720,10 @@ export const BeiluoxiPlugin = async (input, options = {}) => {
       api: baseUrl,
       async models(given, context) {
         const listed = await models(PROVIDER, context)
-        const kept = {}
-        for (const [key, value] of Object.entries(given.models ?? {})) {
-          if (!key.startsWith(GROUP_ROUTE_PREFIX)) kept[key] = value
+        given.models = { ...given.models, ...listed }
+        for (const [id, model] of Object.entries(given.models)) {
+          if ([id, model?.id, model?.api?.id].some(isLegacyRouteModel)) delete given.models[id]
         }
-        given.models = { ...kept, ...listed }
         return given.models
       },
     },
