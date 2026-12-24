@@ -1,5 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
 import BeiluoxiPlugin from "../index.mjs"
 import { provisionGroups, inferenceUrl, candidateKeys, modelEntry } from "../models.mjs"
 import { claimRewards, parseLocalDay } from "../rewards.mjs"
@@ -314,4 +315,11 @@ test("session parser rejects invalid refresh tokens and configuration has the ch
   assert.ok(configured.models["gpt-5.2"])
   assert.equal(modelEntry({ id: "gpt-5.2-xhigh", context_length: "invalid", max_output_tokens: 128_000 }, "https://beiluoxi.top/v1").limit.output, 128_000)
   assert.ok(modelEntry({ id: "gpt-5.2-xhigh" }, "https://beiluoxi.top/v1").variants.xhigh)
+})
+
+test("package manifest exposes 北洛API as the Magpie display name", () => {
+  const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"))
+  assert.equal(pkg.name, "magpie-beiluoxi")
+  assert.equal(pkg.version, "0.1.1")
+  assert.equal(pkg.magpie.name, "北洛API")
 })

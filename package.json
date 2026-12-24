@@ -1,6 +1,6 @@
 {
   "name": "magpie-beiluoxi",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "北洛API provider for Magpie, with model discovery and daily check-in rewards.",
   "repository": {
     "type": "git",
@@ -40,6 +40,7 @@
   ],
   "license": "MIT",
   "magpie": {
+    "name": "北洛API",
     "icon": "assets/logo.svg"
   }
 }
