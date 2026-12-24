@@ -1,4 +1,6 @@
 .host-test/
+.tmp-bun/
+.tmp-bun.zip
 node_modules/
 *.tgz
 beiluoxi-models.json

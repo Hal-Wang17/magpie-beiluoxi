@@ -5,6 +5,7 @@ import BeiluoxiPlugin from "../index.mjs"
 import { provisionGroups, inferenceUrl, candidateKeys, modelEntry } from "../models.mjs"
 import { claimRewards, parseLocalDay } from "../rewards.mjs"
 import { webSessions, sessionFromTokens, PWD_FIELD } from "../session.mjs"
+import { findCurrentKey, keyIsActive } from "../routing.mjs"
 
 const ok = data => new Response(JSON.stringify({ success: true, data }), {
   status: 200, headers: { "content-type": "application/json" },
@@ -96,6 +97,23 @@ test("refresh-only token sign-in exchanges its token before fetching the profile
   assert.equal(result.auth.panelToken, "fresh-token")
 })
 
+test("explicit API key sign-in saves the matching panel key ID", async () => {
+  const network = fakeFetch({
+    "/api/v1/auth/me": () => ok({ id: 1, email: "explicit@example.test" }),
+    "/api/v1/groups/available": () => ok([{ id: "1", name: "默认" }]),
+    "/api/v1/keys": () => ok([{ id: 8, key: "sk-explicit", group_id: "1" }]),
+    "/v1/models": () => ok([{ id: "gpt-5.2" }]),
+  })
+  const plugin = await BeiluoxiPlugin({}, { fetch: network.run })
+  const method = plugin.auth.methods.find(method => method.prompts.some(prompt => prompt.key === "accessToken"))
+  const signIn = method.authorize
+  const result = await signIn({ accessToken: "panel-token", apiKey: "sk-explicit" })
+  assert.equal(result.type, "success")
+  assert.equal(result.keyId, 8)
+  assert.equal(result.auth.keyId, 8)
+  assert.equal(result.auth.primaryGroup, "1")
+})
+
 test("failed sign-in returns failed and does not call the real network", async () => {
   const plugin = await BeiluoxiPlugin({}, { fetch: async () => { throw new Error("offline") } })
   const result = await plugin.auth.methods[3].authorize({ apiKey: "" })
@@ -143,6 +161,8 @@ test("refresh rotation is persisted, deduplicated, and survives later account me
   assert.equal(clean.auth[PWD_FIELD], undefined)
   assert.equal(clean.auth.accessToken, undefined)
   assert.ok(!JSON.stringify(clean).includes("offline-secret"))
+  const other = { accountId: "account-2", auth: { userId: 1 } }
+  assert.equal(sessions.latest(other).auth.panelToken, undefined)
 })
 
 test("concurrent route saves retain newly rotated tokens from the host lock", async () => {
@@ -288,6 +308,8 @@ test("usage reads status without claiming and check-in failures keep the allowed
   let claims = 0
   const network = fakeFetch({
     "/api/v1/auth/me": () => ok({ id: 1, email: "demo@example.test", balance: 2 }),
+    "/api/v1/groups/available": () => ok([{ id: 1, name: "默认" }]),
+    "/api/v1/keys": () => ok([{ id: 1, key: "sk", group_id: 1 }]),
     "/api/v1/checkin/status": () => ok({ today: "2026-12-24", claimed: false, weekly_bonus: { progress: 3, eligible: false } }),
     "/api/v1/checkin/claim": () => { claims++; return ok({ reward: 0.02 }) },
     "/api/v1/checkin/weekly-bonus/claim": () => ok({ reward: 0.2 }),
@@ -320,6 +342,255 @@ test("session parser rejects invalid refresh tokens and configuration has the ch
 test("package manifest exposes 北洛API as the Magpie display name", () => {
   const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"))
   assert.equal(pkg.name, "magpie-beiluoxi")
-  assert.equal(pkg.version, "0.1.1")
+  assert.equal(pkg.version, "0.2.0")
   assert.equal(pkg.magpie.name, "北洛API")
+  assert.equal(pkg.repository.url, "git+https://github.com/Hal-Wang17/magpie-beiluoxi.git")
+  assert.ok(pkg.files.includes("routing.mjs"))
+})
+
+test("current API key matching excludes inactive and expired keys", () => {
+  for (const status of ["inactive", "disabled", "expired", "revoked", "blocked"]) {
+    assert.equal(keyIsActive({ status }), false)
+    assert.throws(() => findCurrentKey([{ key: "sk-current", status }], "sk-current"), /已不存在/)
+  }
+  assert.throws(() => findCurrentKey([{ key: "sk-current", expires_at: Math.floor(Date.now() / 1000) - 1 }], "sk-current"), /已不存在/)
+  assert.equal(findCurrentKey([{ key: "sk-current", expires_at: Math.floor(Date.now() / 1000) + 3600 }], "sk-current").key, "sk-current")
+  assert.equal(keyIsActive({ expires_at: 0 }), true)
+  assert.throws(() => findCurrentKey([{ key: "sk-current" }, { key: "sk-current" }], "sk-current"), /多条记录/)
+})
+
+function routeFixture({ modelError = false, id = 1 } = {}) {
+  const groups = [{ id: 1, name: "默认" }, { id: 2, name: "低价" }, { id: 3, name: "高速" }]
+  let keyGroup = 1
+  let panelToken = "old-panel"
+  const rejectedTokens = new Set()
+  let renewals = 0
+  const updates = []
+  const authorized = request => {
+    const token = request.headers.get("authorization")?.replace(/^Bearer /, "")
+    return token === panelToken && !rejectedTokens.has(token)
+  }
+  const network = fakeFetch({
+    "/api/v1/auth/refresh": (_url, request) => {
+      assert.equal(JSON.parse(request.body).refresh_token, record.refresh)
+      renewals++
+      panelToken = renewals === 1 ? "token-next" : "fresh-panel"
+      return ok({ access_token: panelToken, refresh_token: renewals === 1 ? "fresh-refresh" : "renewed-refresh", expires_in: 3600 })
+    },
+    "/api/v1/auth/me": (_url, request) => {
+      if (!authorized(request)) return Response.json({ success: false, error: "expired" }, { status: 401 })
+      return ok({ id, email: `demo-${id}@example.test`, balance: 1 })
+    },
+    "/api/v1/groups/available": (_url, request) => {
+      if (!authorized(request)) return Response.json({ success: false, error: "expired" }, { status: 401 })
+      return ok(groups)
+    },
+    "/api/v1/keys": (_url, request) => {
+      if (!authorized(request)) return Response.json({ success: false, error: "expired" }, { status: 401 })
+      return ok([
+      { id: 8, key: "sk-***", group_id: keyGroup },
+      { id: 9, key: "sk-other", group_id: 2 },
+    ])
+    },
+    "/api/v1/keys/8": (_url, request) => {
+      assert.equal(request.method, "PUT")
+      if (!authorized(request)) return Response.json({ success: false, error: "expired" }, { status: 401 })
+      updates.push(JSON.parse(request.body))
+      keyGroup = updates.at(-1).group_id
+      return ok({ id: 8, key: "sk-current", group_id: keyGroup })
+    },
+    "/api/v1/checkin/status": (_url, request) => {
+      if (!authorized(request)) return Response.json({ success: false, error: "expired" }, { status: 401 })
+      return ok({ today: "2026-12-24", claimed: true, weekly_bonus: { progress: 1 } })
+    },
+    "/v1/chat/completions": (_url, { headers, body }) => {
+      assert.equal(headers.get("authorization"), "Bearer sk-current")
+      assert.equal(JSON.parse(body).model, "gpt-5.2")
+      return Response.json({ id: "mock", choices: [{ message: { role: "assistant", content: "mock" } }] })
+    },
+    "/v1/models": () => modelError ? Promise.reject(new Error("mock model unavailable")) : ok([{ id: "gpt-5.2" }]),
+  })
+  let record = {
+    key: "sk-current", refresh: `old-refresh-${id}`, accountId: `demo-${id}@example.test`,
+    auth: { userId: id, keyId: 8, panelToken: "old-panel", routes: {
+      groups, groupKeys: { 1: "sk-current", 2: "sk-other" }, modelGroups: { "gpt-5.2": ["2", "1"] }, plaza: {},
+    } },
+  }
+  return {
+    updates,
+    network,
+    renewals: () => renewals,
+    record: () => record,
+    setExpires(value) { record.expires = value; record.auth.expires = value },
+    expireBeforeUpdate() { rejectedTokens.add("old-panel") },
+    expireRenewedBeforeUpdate() {
+      rejectedTokens.add("old-panel")
+      rejectedTokens.add("token-next")
+    },
+    plugin: BeiluoxiPlugin({ client: { auth: {
+      lock: async (_request, fn) => {
+        await fn(record)
+      },
+      set: async ({ body }) => { record = body },
+    } } }, { fetch: (...args) => network.run(...args) }),
+  }
+}
+
+test("group selection cycles and confirmation updates only the active API key", async () => {
+  const fixture = routeFixture()
+  const plugin = await fixture.plugin
+  const getAuth = async () => fixture.record()
+  let usage = await plugin.auth.usage(getAuth)
+  assert.match(usage.windows.find(window => window.name === "当前线路").display, /默认/)
+  assert.match(usage.windows.find(window => window.name === "待切换线路").display, /低价/)
+  assert.equal(usage.actions.length, 4)
+  assert.equal(usage.actions.find(action => action.id === "route-confirm").confirm.includes("计费倍率"), true)
+  const selection = await plugin.auth.action(getAuth, {}, { id: "route-select" })
+  assert.match(selection.message, /高速/)
+  usage = await plugin.auth.usage(getAuth)
+  assert.match(usage.windows.find(window => window.name === "待切换线路").display, /高速/)
+  await assert.rejects(() => plugin.auth.action(getAuth, {}, { id: "unknown" }), /未知操作/)
+  const result = await plugin.auth.action(getAuth, {}, { id: "route-confirm" })
+  assert.match(result.message, /高速/)
+  assert.deepEqual(fixture.updates, [{ group_id: 3 }])
+  assert.equal(fixture.record().auth.routes.primaryGroup, 3)
+  assert.equal(fixture.record().auth.keyId, 8)
+  assert.equal(fixture.record().auth.routes.groupKeys["3"], "sk-current")
+  assert.equal(fixture.record().auth.routes.groupKeys["2"], "sk-other")
+  assert.equal(candidateKeys(fixture.record(), "gpt-5.2")[0], "sk-current")
+  usage = await plugin.auth.usage(getAuth)
+  assert.match(usage.windows.find(window => window.name === "当前线路").display, /高速/)
+  const restored = await plugin.auth.action(getAuth, {}, { id: "route-confirm" })
+  assert.match(restored.message, /默认/)
+  assert.deepEqual(fixture.updates, [{ group_id: 3 }, { group_id: 1 }])
+})
+
+test("two accounts retain independent group selections and API keys", async () => {
+  const first = routeFixture()
+  const second = routeFixture({ id: 2 })
+  const firstPlugin = await first.plugin
+  const secondPlugin = await second.plugin
+  const firstAuth = async () => first.record()
+  const secondAuth = async () => second.record()
+  let usage = await firstPlugin.auth.usage(firstAuth)
+  assert.match(usage.windows.find(window => window.name === "当前线路").display, /默认/)
+  await firstPlugin.auth.action(firstAuth, {}, { id: "route-select" })
+  usage = await firstPlugin.auth.usage(firstAuth)
+  assert.match(usage.windows.find(window => window.name === "待切换线路").display, /高速/)
+  usage = await secondPlugin.auth.usage(secondAuth)
+  assert.match(usage.windows.find(window => window.name === "待切换线路").display, /低价/)
+  await firstPlugin.auth.action(firstAuth, {}, { id: "route-confirm" })
+  await secondPlugin.auth.action(secondAuth, {}, { id: "route-confirm" })
+  assert.deepEqual(first.updates, [{ group_id: 3 }])
+  assert.deepEqual(second.updates, [{ group_id: 2 }])
+  assert.equal(first.record().auth.routes.primaryGroup, 3)
+  assert.equal(second.record().auth.routes.primaryGroup, 2)
+  usage = await firstPlugin.auth.usage(firstAuth)
+  assert.match(usage.windows.find(window => window.name === "当前线路").display, /高速/)
+  assert.match(usage.windows.find(window => window.name === "待切换线路").display, /默认/)
+  usage = await secondPlugin.auth.usage(secondAuth)
+  assert.match(usage.windows.find(window => window.name === "当前线路").display, /低价/)
+  assert.match(usage.windows.find(window => window.name === "待切换线路").display, /默认/)
+  await secondPlugin.auth.action(secondAuth, {}, { id: "route-confirm" })
+  await firstPlugin.auth.action(firstAuth, {}, { id: "route-confirm" })
+  assert.deepEqual(first.updates, [{ group_id: 3 }, { group_id: 1 }])
+  assert.deepEqual(second.updates, [{ group_id: 2 }, { group_id: 1 }])
+  assert.equal(first.record().auth.routes.primaryGroup, 1)
+  assert.equal(second.record().auth.routes.primaryGroup, 1)
+  assert.equal(first.record().key, "sk-current")
+  assert.equal(second.record().key, "sk-current")
+  assert.equal(first.record().auth.keyId, 8)
+  assert.equal(second.record().auth.keyId, 8)
+  assert.equal(candidateKeys(first.record(), "gpt-5.2")[0], "sk-current")
+  assert.equal(candidateKeys(second.record(), "gpt-5.2")[0], "sk-current")
+})
+
+test("confirming the current group does not send an update", async () => {
+  const fixture = routeFixture()
+  const plugin = await fixture.plugin
+  const getAuth = async () => fixture.record()
+  await plugin.auth.usage(getAuth)
+  await plugin.auth.action(getAuth, {}, { id: "route-select" })
+  await plugin.auth.action(getAuth, {}, { id: "route-select" })
+  const result = await plugin.auth.action(getAuth, {}, { id: "route-confirm" })
+  assert.match(result.message, /默认/)
+  assert.match(result.message, /无需切换/)
+  assert.deepEqual(fixture.updates, [])
+})
+
+test("group switching renews a 401 session and survives consecutive failures", async () => {
+  const fixture = routeFixture()
+  fixture.setExpires(Date.now() + 3_600_000)
+  fixture.expireBeforeUpdate()
+  const plugin = await fixture.plugin
+  const getAuth = async () => fixture.record()
+  await plugin.auth.usage(getAuth)
+  await plugin.auth.action(getAuth, {}, { id: "route-confirm" })
+  assert.equal(fixture.renewals(), 1)
+  assert.equal(fixture.record().refresh, "fresh-refresh")
+  assert.equal(fixture.record().auth.panelToken, "token-next")
+  assert.ok(fixture.record().expires > Date.now())
+  assert.deepEqual(fixture.updates, [{ group_id: 2 }])
+  const originalTransport = fixture.network.run
+  fixture.network.run = async (input, init) => {
+    if (String(init?.method ?? "GET").toUpperCase() === "PUT") throw new Error("mock failure")
+    return originalTransport(input, init)
+  }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await plugin.auth.usage(getAuth)
+    await plugin.auth.action(getAuth, {}, { id: "route-select" })
+    await assert.rejects(() => plugin.auth.action(getAuth, {}, { id: "route-confirm" }), /mock failure/)
+  }
+  assert.deepEqual(fixture.updates, [{ group_id: 2 }])
+})
+
+test("a rejected renewed token is refreshed again before the group update is retried", async () => {
+  const fixture = routeFixture()
+  fixture.setExpires(Date.now() + 3_600_000)
+  fixture.expireRenewedBeforeUpdate()
+  const plugin = await fixture.plugin
+  const getAuth = async () => fixture.record()
+  await plugin.auth.usage(getAuth)
+  const outcome = await plugin.auth.action(getAuth, {}, { id: "route-confirm" })
+  assert.match(outcome.message, /已将密钥/)
+  assert.equal(fixture.renewals(), 2)
+  assert.equal(fixture.record().refresh, "renewed-refresh")
+  assert.equal(fixture.record().auth.panelToken, "fresh-panel")
+  assert.deepEqual(fixture.updates, [{ group_id: 2 }])
+})
+
+test("a completed group switch is retained when model refresh fails", async () => {
+  const fixture = routeFixture({ modelError: true })
+  const plugin = await fixture.plugin
+  const getAuth = async () => fixture.record()
+  await plugin.auth.usage(getAuth)
+  const result = await plugin.auth.action(getAuth, {}, { id: "route-confirm" })
+  assert.match(result.message, /线路已保存/)
+  assert.equal(fixture.record().auth.routes.primaryGroup, 2)
+  assert.equal(fixture.record().key, "sk-current")
+  const loader = await plugin.auth.loader(getAuth)
+  await loader.fetch("https://beiluoxi.top/v1/chat/completions", { method: "POST", body: JSON.stringify({ model: "gpt-5.2" }) })
+})
+
+test("missing alternatives and API-key-only sessions have a web management fallback", async () => {
+  const network = fakeFetch({
+    "/api/v1/auth/me": () => ok({ id: 1, email: "demo@example.test" }),
+    "/api/v1/groups/available": () => ok([{ id: 1, name: "默认" }]),
+    "/api/v1/keys": () => ok([{ id: 1, key: "sk-only", group_id: 1 }]),
+    "/api/v1/checkin/status": () => ok({ today: "2026-12-24", claimed: true }),
+  })
+  const plugin = await BeiluoxiPlugin({}, { fetch: network.run })
+  const webRecord = { key: "sk-only", auth: { userId: 1, panelToken: "panel" } }
+  const usage = await plugin.auth.usage(async () => webRecord)
+  assert.equal(usage.windows.some(window => window.name === "待切换线路"), false)
+  assert.equal(usage.actions.find(action => action.id === "route-confirm").label, "打开密钥管理页")
+  const selection = await plugin.auth.action(async () => webRecord, {}, { id: "route-select" })
+  assert.match(selection.message, /没有其他可用分组/)
+  const confirmation = await plugin.auth.action(async () => webRecord, {}, { id: "route-confirm" })
+  assert.equal(confirmation.url, "https://beiluoxi.xyz/keys")
+  const keyOnly = { key: "sk-only", auth: { userId: "key:only" } }
+  const keyUsage = await plugin.auth.usage(async () => keyOnly)
+  assert.ok(keyUsage.windows.some(window => window.name === "分组线路"))
+  const fallback = await plugin.auth.action(async () => keyOnly, {}, { id: "route-select" })
+  assert.equal(fallback.url, "https://beiluoxi.xyz/keys")
 })

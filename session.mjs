@@ -37,8 +37,10 @@ export const inferenceKeyOf = record => String(mergedOf(record).key ?? mergedOf(
 function sessionId(record) {
   const merged = mergedOf(record)
   return createHash("sha256").update(JSON.stringify([
+    merged.accountId ?? merged.email ?? "",
     merged.userId ?? merged.uid ?? "",
     merged.key ?? "",
+    merged.keyId ?? "",
     merged.panelToken ?? "",
     refreshOf(record),
     merged.expires ?? "",
@@ -139,15 +141,25 @@ export function webSessions({ provider, client, renew }) {
   const accountReplacements = new Map()
   const scopeOf = record => {
     const merged = mergedOf(record)
-    const identity = merged.userId ?? merged.accountId ?? merged.email
-    return identity === undefined || identity === "" ? "" : String(identity)
+    const identity = merged.accountId ?? merged.userId ?? merged.email
+    return identity === undefined || identity === "" ? "" : `account:${identity}`
+  }
+  const legacyScopeOf = record => {
+    const merged = mergedOf(record)
+    return merged.userId === undefined || merged.userId === "" ? "" : `user:${merged.userId}`
   }
   const authClient = client?.auth
+
+  function rememberRenewal(record, session) {
+    if (scopeOf(record)) remember(accountReplacements, scopeOf(record), session)
+    if (legacyScopeOf(record)) remember(accountReplacements, legacyScopeOf(record), session)
+  }
 
   function latest(record) {
     let current = record
     for (let hop = 0; hop < 128; hop++) {
-      const patch = replacements.get(sessionId(current)) ?? (scopeOf(current) ? accountReplacements.get(scopeOf(current)) : undefined)
+      const scope = mergedOf(current).accountId || mergedOf(current).email ? scopeOf(current) : legacyScopeOf(current) || scopeOf(current)
+      const patch = replacements.get(sessionId(current)) ?? (scope ? accountReplacements.get(scope) : undefined)
       if (!patch) break
       const next = buildSavedSession(current, {
         panelToken: patch.panelToken,
@@ -160,33 +172,35 @@ export function webSessions({ provider, client, renew }) {
     return current
   }
 
-  async function renewSession(record, signal) {
+  async function renewSession(record, signal, rejectedPanelToken = "", rejectCached = false) {
     const current = latest(record)
-    if (current !== record) {
+    if (current !== record && !rejectCached &&
+      (!rejectedPanelToken || panelTokenOf(current) !== rejectedPanelToken)) {
       const merged = mergedOf(current)
       return { panelToken: merged.panelToken, refreshToken: refreshOf(current), expires: merged.expires }
     }
-    const id = sessionId(record)
+    const id = sessionId(current)
     if (pending.has(id)) return pending.get(id)
     const task = (async () => {
-      const refreshToken = refreshOf(record)
-      if (!panelTokenOf(record) && refreshToken) {
+      const refreshToken = refreshOf(current)
+      if (!panelTokenOf(current) && refreshToken) {
         const session = tokenSession(await renew(refreshToken, signal), refreshToken)
         remember(replacements, id, session)
-        if (scopeOf(record)) remember(accountReplacements, scopeOf(record), session)
+        rememberRenewal(current, session)
         return session
       }
       if (!refreshToken) throw expired("网页会话已过期且没有刷新令牌，请重新登录")
       let session
       try {
         session = tokenSession(await renew(refreshToken, signal), refreshToken)
+        if (session.refreshToken) rememberRenewal(current, session)
       } catch (error) {
         if (rejectedRefresh(error)) throw expired(error?.message || "北洛API 刷新令牌已失效，请重新登录")
         throw new Error(`北洛API 网页令牌续期暂时失败，登录信息已保留：${error?.message ?? error}`)
       }
       if (session.refreshToken) {
         remember(replacements, id, session)
-        if (scopeOf(record)) remember(accountReplacements, scopeOf(record), session)
+        rememberRenewal(current, session)
       }
       return session
     })()
@@ -202,7 +216,7 @@ export function webSessions({ provider, client, renew }) {
     if (typeof authClient?.set !== "function") return
     const save = stored => authClient.set({
       path: { id: provider },
-      body: buildSavedSession(stored ?? record, patch),
+      body: buildSavedSession(latest(stored ?? record), patch),
     })
     if (typeof authClient.lock === "function") {
       let locked = false
@@ -224,18 +238,20 @@ export function webSessions({ provider, client, renew }) {
     const current = latest(record)
     const merged = mergedOf(current)
     let active = current
-    if (refreshOf(current) && Number.isFinite(Number(merged.expires)) && Number(merged.expires) < Date.now() + 120_000) {
+    if (panelTokenOf(current) && refreshOf(current) && Number.isFinite(Number(merged.expires)) && Number(merged.expires) < Date.now() + 120_000) {
       const session = await renewSession(current, signal)
       await saveSession(current, session)
       active = latest(current)
     }
-    try {
-      return await run(panelTokenOf(active), active)
-    } catch (error) {
-      if (error?.status !== 401 || signal?.aborted) throw error
-      const session = await renewSession(active, signal)
-      await saveSession(active, session)
-      return run(session.panelToken, latest(active))
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await run(panelTokenOf(active), active)
+      } catch (error) {
+        if (error?.status !== 401 || signal?.aborted || attempt >= 2) throw error
+        const session = await renewSession(active, signal, panelTokenOf(active))
+        await saveSession(active, session)
+        active = latest(active)
+      }
     }
   }
 

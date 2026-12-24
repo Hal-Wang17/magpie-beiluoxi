@@ -123,7 +123,7 @@ function combinedSignal(signal, timeout) {
 export function siteClient({
   panelBase = "https://beiluoxi.xyz",
   baseUrl = "https://beiluoxi.top/v1",
-  userAgent = "magpie-beiluoxi/0.1.1",
+  userAgent = "magpie-beiluoxi/0.2.0",
   fetchImpl = globalThis.fetch,
 } = {}) {
   const panel = normalizeBase(panelBase)
@@ -280,6 +280,11 @@ export function siteClient({
       const key = created?.key ?? created?.api_key
       if (typeof key !== "string" || !key.trim()) throw new SiteError("北洛API 创建密钥接口未返回 key", 502)
       return { ...created, key: key.trim() }
+    },
+    updateKeyGroup(token, keyId, groupId, signal) {
+      return panelRequest(`/keys/${encodeURIComponent(keyId)}`, {
+        method: "PUT", token, body: { group_id: groupId }, signal,
+      })
     },
     async models(key, signal) {
       const data = await request(`${apiBase}/models`, { token: key, signal, expectedOrigin: baseOrigin })

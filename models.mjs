@@ -1,4 +1,5 @@
 const NESTED_KEY = "au" + "th"
+import { keyIsActive, keyValue, keyGroupId } from "./routing.mjs"
 
 export const MODEL_SPECS = {
   "gpt-6.2": { context: 400_000, output: 128_000, reasoning: true },
@@ -141,14 +142,22 @@ export async function provisionGroups(api, token, { explicitKey = "", createKeys
         raw: model,
       })))
   const groupKeys = {}
+  const keyRecords = {}
   if (explicitKey) {
-    const found = keys.find(key => key.key === explicitKey && key.status !== "disabled")
-    if (found?.group_id !== undefined) groupKeys[String(found.group_id)] = explicitKey
+    const found = keys.find(key => keyValue(key) === explicitKey && keyIsActive(key))
+    if (found && keyGroupId(found) !== "") {
+      groupKeys[String(keyGroupId(found))] = explicitKey
+      keyRecords[String(keyGroupId(found))] = found
+    }
     else groupKeys["explicit"] = explicitKey
   }
   for (const key of keys) {
-    if (key.status === "disabled" || typeof key.key !== "string" || !key.key || key.group_id === undefined || key.group_id === null) continue
-    groupKeys[String(key.group_id)] ??= key.key
+    if (!keyIsActive(key) || !keyValue(key) || keyValue(key).includes("*") || keyGroupId(key) === "") continue
+    const id = String(keyGroupId(key))
+    if (!groupKeys[id]) {
+      groupKeys[id] = keyValue(key)
+      keyRecords[id] = key
+    }
   }
   if (createKeys && !explicitKey) {
     for (const group of groups.slice(0, 8)) {
@@ -156,13 +165,17 @@ export async function provisionGroups(api, token, { explicitKey = "", createKeys
       if (groupKeys[id]) continue
       const created = await api.createKey(token, `magpie-${id}-${Date.now().toString(36)}`, group.id, signal)
       groupKeys[id] = created.key
+      keyRecords[id] = created
     }
   }
   const ordered = [...groups].sort((a, b) => Number(a.rate_multiplier ?? 1) - Number(b.rate_multiplier ?? 1) ||
     Number(a.id) - Number(b.id))
+  const existingKey = keys.find(key => keyIsActive(key) && keyValue(key) && !keyValue(key).includes("*") && keyGroupId(key) !== "")
   return {
     groups: ordered,
     groupKeys,
+    keyRecords,
+    primaryGroup: existingKey ? keyGroupId(existingKey) : "",
     modelGroups: {},
     plaza: Object.fromEntries(models.map(model => [model.id, { ...model.raw, id: model.id, platform: model.platform, groupId: model.groupId }])),
   }
@@ -201,7 +214,14 @@ export function candidateKeys(record, modelId) {
   }
   const groups = Array.isArray(merged.groups) ? merged.groups : []
   const candidates = merged.modelGroups?.[modelId] ?? []
-  const ids = Array.isArray(candidates) ? candidates : [candidates]
+  const ids = Array.isArray(candidates) ? [...candidates] : [candidates]
+  const primaryId = merged.primaryGroup === undefined ? "" : String(merged.primaryGroup)
+  const primaryKey = primaryId ? merged.groupKeys?.[primaryId] : ""
+  const selectedKey = merged.key ?? merged.access
+  if (selectedKey && primaryKey === selectedKey && ids.includes(primaryId)) {
+    ids.splice(ids.indexOf(primaryId), 1)
+    ids.unshift(primaryId)
+  }
   for (const group of groups) {
     const id = String(group.id)
     if (!ids.includes(id)) ids.push(id)

@@ -36,10 +36,23 @@ async function mockTransport(input, init = {}) {
     assert.equal(headers.get("authorization"), "Bearer mock-panel")
     return ok({ id: 1, email: "offline@example.test", balance: 3 })
   }
-  if (path === "/api/v1/groups/available") return ok([{ id: 1, name: "默认", rate_multiplier: 1 }])
+  if (path === "/api/v1/groups/available") return ok([{ id: 1, name: "默认", rate_multiplier: 1 }, { id: 2, name: "低价", rate_multiplier: 0.5 }])
   if (path === "/api/v1/keys") {
+    if (init.method === "POST") {
+      const { group_id: groupId } = JSON.parse(body)
+      assert.equal(groupId, 2)
+      return ok({ id: 9, key: "mock-secondary-key", group_id: groupId, status: "active" })
+    }
     assert.equal(headers.get("authorization"), "Bearer mock-panel")
-    return ok([{ key: "mock-key", group_id: 1, status: "active" }])
+    return ok([{ id: 8, key: "mock-key", group_id: globalThis.mockKeyGroup ?? 1, status: "active" }])
+  }
+  if (path === "/api/v1/keys/8") {
+    assert.equal(init.method, "PUT")
+    assert.equal(headers.get("authorization"), "Bearer mock-panel")
+    const groupId = JSON.parse(body).group_id
+    assert.ok([1, 2].includes(groupId))
+    globalThis.mockKeyGroup = groupId
+    return ok({ id: 8, group_id: groupId })
   }
   if (path === "/api/v1/model-plaza") return ok([])
   if (path === "/api/v1/checkin/status") {
@@ -106,7 +119,7 @@ function startHost(directory) {
   return { rpc, close }
 }
 
-test("real Magpie host loads the package and completes login, models, inference, usage and check-in with mocks", async () => {
+test("real Magpie host loads the package and completes login, models, inference, group switching, usage and check-in with mocks", async () => {
   const directory = await mkdtemp(join(tmpdir(), "magpie-beiluoxi-"))
   const { rpc, close } = startHost(directory)
   try {
@@ -122,6 +135,7 @@ test("real Magpie host loads the package and completes login, models, inference,
     const account = signIn.account
     const saved = JSON.parse(await readFile(join(directory, "plugin-auth.json"), "utf8"))[account]
     assert.equal(saved.auth.panelToken, "mock-panel")
+    assert.equal(saved.auth.keyId, 8)
     assert.equal(saved[PWD_FIELD_FOR_TEST], undefined)
     const signed = (await rpc("providers", { local: [provider] })).find(item => item.id === provider)
     assert.equal(signed.signedIn, true, JSON.stringify(signed))
@@ -140,6 +154,29 @@ test("real Magpie host loads the package and completes login, models, inference,
     }
     await chat(false)
     await chat(true)
+    const initialUsage = await rpc("usage", { provider, account })
+    const initialTarget = initialUsage.windows.find(window => window.name === "待切换线路")
+    assert.match(initialTarget.display, /低价/)
+    const selection = await rpc("action", { provider, account, id: "route-select" })
+    assert.match(selection.message, /默认/)
+    const nextSelection = await rpc("action", { provider, account, id: "route-select" })
+    assert.match(nextSelection.message, /低价/)
+    const target = (await rpc("usage", { provider, account })).windows.find(window => window.name === "待切换线路")
+    assert.match(target.display, /低价/)
+    const switched = await rpc("action", { provider, account, id: "route-confirm" })
+    assert.match(switched.message, /低价/)
+    const current = (await rpc("usage", { provider, account })).windows.find(window => window.name === "当前线路")
+    assert.equal(current.display, "低价")
+    const updated = JSON.parse(await readFile(join(directory, "plugin-auth.json"), "utf8"))[account]
+    assert.equal(updated.auth.primaryGroup, 2)
+    assert.equal(updated.key, "mock-key")
+    assert.equal(updated.auth.keyId, 8)
+    assert.equal(updated.auth.groupKeys["2"], "mock-key")
+    await chat(false)
+    await chat(true)
+    const switchedBack = await rpc("action", { provider, account, id: "route-confirm" })
+    assert.match(switchedBack.message, /默认/)
+    await chat(false)
     const usage = await rpc("usage", { provider, account })
     assert.ok(usage.windows.some(window => window.name === "账户余额" && window.balance === 3))
     assert.ok(usage.windows.some(window => window.name === "每日签到"))
