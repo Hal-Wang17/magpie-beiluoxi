@@ -1,0 +1,5 @@
+.host-test/
+node_modules/
+*.tgz
+beiluoxi-models.json
+beiluoxi-models.json.*.tmp
