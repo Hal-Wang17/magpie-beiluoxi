@@ -40,14 +40,6 @@ function routeWindow(prefix, route) {
   return { name: `${prefix} ·${priceLabel(route)}${route.tag}`, display: route.name, aside: true }
 }
 
-function label(route, prefix = "") {
-  const suffix = route.tag + priceLabel(route)
-  // Magpie truncates labels at 40 UTF-16 units. Keep the group ID and price intact.
-  const room = 40 - prefix.length - suffix.length
-  if (room < 4) return `${prefix}分组 ${route.id} · 倍率见详情${route.peak ? " · 分时" : ""}`
-  return `${prefix}${short(route.name, Math.min(16, room))}${suffix}`
-}
-
 function detail(route) {
   const suffix = `${route.tag} ${route.rate}${route.peak ? `（${short(route.peak, 48)}）` : ""}`
   // Two descriptions plus the shared-key warning must fit the 300-unit prompt.
@@ -63,8 +55,7 @@ function lines(snapshot) {
     names.add(route.name)
   }
   for (const route of groups) {
-    const room = 40 - priceLabel(route).length
-    if (duplicates.has(route.name) || route.name.length > Math.min(16, room)) {
+    if (duplicates.has(route.name) || route.name.length > 16) {
       route.tag = ` #${route.id}`
     }
   }
@@ -112,11 +103,23 @@ export function routeCard(snapshot, picker) {
   }
 
   const pageLabel = `第 ${page + 1}/${pages} 页`
-  if (browsing) {
+  if (offset !== null) {
+    windows.push({ name: "选择线路", display: `${pageLabel} · 本页 ${rangeLabel(offset, rows.length)} 号`, aside: true })
+  } else {
     windows.push({ name: "可选线路", display: `${pageLabel} · 共 ${targets.length} 条`, aside: true })
-    for (const [index, route] of rows.entries()) {
-      windows.push(routeWindow(index + 1, route))
-    }
+  }
+
+  // Magpie wraps all action buttons together. Keep route details in the two-column grid.
+  const firstNumber = (offset ?? 0) + 1
+  const visible = browsing ? rows : picker.visible
+  for (const [slot, route] of visible.entries()) {
+    windows.push(routeWindow(firstNumber + slot, route))
+  }
+  if (visible.length % 2) {
+    windows.push({ name: "密钥尾号", display: tail, aside: true })
+  }
+
+  if (browsing) {
     const actions = picker.ranges.map(start => ({
       id: `${picker.prefix}-range-${start}`,
       label: `选 ${rangeLabel(start, rows.length)}`,
@@ -130,11 +133,10 @@ export function routeCard(snapshot, picker) {
 
   const actions = picker.visible.map((target, slot) => ({
     id: `${picker.prefix}-${slot}`,
-    label: label(target, grouped ? `${offset + slot + 1}. ` : ""),
+    label: `选 ${firstNumber + slot}`,
     confirm: `将密钥尾号 ${tail} 从「${detail(current)}」切换到「${detail(target)}」？共用这把密钥的工具会一起切换，可用模型可能变化。`,
   }))
   if (grouped) {
-    windows.push({ name: "选择线路", display: `${pageLabel} · 本页 ${rangeLabel(offset, rows.length)} 号`, aside: true })
     actions.push({ id: `${picker.prefix}-list`, label: "返回列表" })
   } else {
     actions.push({ id: "route-back", label: "返回" })

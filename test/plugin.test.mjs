@@ -342,7 +342,7 @@ test("session parser rejects invalid refresh tokens and configuration has the ch
 test("package manifest exposes 北洛API as the Magpie display name", () => {
   const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"))
   assert.equal(pkg.name, "magpie-beiluoxi")
-  assert.equal(pkg.version, "0.4.2")
+  assert.equal(pkg.version, "0.4.3")
   assert.equal(pkg.magpie.name, "北洛API")
   assert.equal(pkg.repository.url, "git+https://github.com/Hal-Wang17/magpie-beiluoxi.git")
   assert.ok(pkg.files.includes("routing.mjs"))
@@ -493,12 +493,14 @@ async function openPicker(plugin, getAuth) {
 
 async function pickRoute(plugin, getAuth, name) {
   const card = await openPicker(plugin, getAuth)
-  const button = card.actions.find(action => action.label.startsWith(name))
+  const row = card.windows.find(window => /^[1-6] · /.test(window.name) && window.display === name)
+  assert.ok(row, `missing route window ${name}`)
+  const button = card.actions.find(action => action.label === `选 ${row.name[0]}`)
   assert.ok(button?.confirm, `missing route ${name}`)
   return button
 }
 
-test("the account card shows rates, selects a route by name and restores the original route", async () => {
+test("the account card shows rates, selects a route by number and restores the original route", async () => {
   const fixture = routeFixture()
   const plugin = await fixture.plugin
   const getAuth = fixture.record
@@ -509,7 +511,8 @@ test("the account card shows rates, selects a route by name and restores the ori
   const progress = usage.windows.find(window => window.name === "七日签到")
   assert.deepEqual(progress, { name: "七日签到", amount: 1, limit: 7, used: 100 / 7, unit: "天", aside: true })
   const picker = await openPicker(plugin, getAuth)
-  assert.deepEqual(picker.actions.map(button => button.label), ["低价 ×0.5", "高速 ×2", "返回"])
+  assert.deepEqual(picker.actions.map(button => button.label), ["选 1", "选 2", "返回"])
+  assert.deepEqual(picker.windows.slice(2, 4).map(w => [w.name, w.display]), [["1 · ×0.5", "低价"], ["2 · ×2", "高速"]])
   assert.deepEqual((await plugin.auth.usage(getAuth)).actions, picker.actions)
   const high = picker.actions[1]
   assert.match(high.confirm, /尾号 rent.*默认 ×1.*高速 ×2.*共用/)
@@ -534,12 +537,13 @@ test("the account card shows rates, selects a route by name and restores the ori
   assert.deepEqual(fixture.updates, [{ group_id: 3 }, { group_id: 1 }])
 })
 
-test("route labels distinguish duplicate and shortened names within Magpie's limits", async () => {
+test("route windows and confirmations distinguish duplicate and long names within Magpie's limits", async () => {
   const fixture = routeFixture()
   const plugin = await fixture.plugin
   fixture.groups[2].name = "低价"
   const card = await openPicker(plugin, fixture.record)
-  assert.deepEqual(card.actions.map(action => action.label), ["低价 #2 ×0.5", "低价 #3 ×2", "返回"])
+  assert.deepEqual(card.actions.map(action => action.label), ["选 1", "选 2", "返回"])
+  assert.deepEqual(card.windows.slice(2, 4).map(w => w.name), ["1 · ×0.5 #2", "2 · ×2 #3"])
   assert.match(card.actions[0].confirm, /低价 #2 ×0.5/)
 
   fixture.rates[2] = Number.MAX_VALUE
@@ -555,7 +559,9 @@ test("route labels distinguish duplicate and shortened names within Magpie's lim
   }
   const updated = await plugin.auth.usage(fixture.record)
   for (const [i, action] of updated.actions.slice(0, 2).entries()) {
-    assert.ok(action.label.includes(`#${i + 2}`))
+    assert.equal(action.label, `选 ${i + 1}`)
+    assert.ok(updated.windows[i + 2].name.includes(`#${i + 2}`))
+    assert.equal(updated.windows[i + 2].display, fixture.groups[i + 1].name)
     assert.ok(action.label.length <= 40 && action.label.isWellFormed())
     assert.ok(action.confirm.length <= 300 && action.confirm.isWellFormed())
     assert.ok(action.confirm.includes(`#${i + 2}`))
@@ -632,6 +638,43 @@ test("37 routes keep full names and visible rates across six full pages and a si
   assert.deepEqual(fixture.updates, [])
 })
 
+test("both three-route ranges keep long names in the grid and Back in the numbered action bar", async () => {
+  const fixture = routeFixture()
+  const plugin = await fixture.plugin
+  const click = button => plugin.auth.action(fixture.record, {}, button)
+  fixture.groups.splice(1, 2,
+    { id: 337, name: "GPT【特惠组】速度优质/质量优先直连", rate_multiplier: 0.039 },
+    { id: 338, name: "GPT 砸盘（备用）90缓", rate_multiplier: 0.055 },
+    { id: 380, name: "GPT不降智-全模型【砸盘】（直连）", rate_multiplier: 0.055 },
+    { id: 4, name: "快速", rate_multiplier: 0.2 },
+    { id: 5, name: "长文本", rate_multiplier: 0.6 },
+    { id: 6, name: "通用", rate_multiplier: 1.2 },
+  )
+  let list = await openPicker(plugin, fixture.record)
+  assert.deepEqual(list.windows.slice(2, 5).map(w => w.name), ["1 · ×0.039 #337", "2 · ×0.055", "3 · ×0.055 #380"])
+  for (const start of [0, 3]) {
+    await click(list.actions[start / 3])
+    const card = await plugin.auth.usage(fixture.record)
+    const numbers = [start + 1, start + 2, start + 3]
+    assert.deepEqual(card.actions.map(button => button.label), [...numbers.map(n => `选 ${n}`), "返回列表"])
+    assert.deepEqual(card.windows.slice(2, 5), list.windows.slice(2 + start, 5 + start))
+    assert.deepEqual(card.windows[5], { name: "密钥尾号", display: "rent", aside: true })
+    assert.equal(card.windows[6].name, "账户余额")
+    for (const [slot, number] of numbers.entries()) {
+      const group = fixture.groups[number]
+      assert.equal(card.windows[slot + 2].display, group.name)
+      assert.ok(card.actions[slot].confirm.includes(group.name))
+      assert.ok(card.actions[slot].confirm.includes(`×${group.rate_multiplier}`))
+    }
+    assert.equal(card.actions.at(-1).confirm, undefined)
+    await click(card.actions.at(-1))
+    const restored = await plugin.auth.usage(fixture.record)
+    assert.deepEqual(restored.windows, list.windows)
+    list = restored
+  }
+  assert.deepEqual(fixture.updates, [])
+})
+
 test("a range opens numbered choices on its own page, supports Back and writes only the confirmed group", async () => {
   const fixture = routeFixture()
   const plugin = await fixture.plugin
@@ -644,7 +687,9 @@ test("a range opens numbered choices on its own page, supports Back and writes o
   assert.deepEqual(second.actions.map(button => button.label), ["选 1–3", "选 4–5", "回首页", "返回"])
   await click(second.actions[1])
   const choices = await plugin.auth.usage(getAuth)
-  assert.deepEqual(choices.actions.map(button => button.label), ["4. 分组11 ×0", "5. 分组12 ×0", "返回列表"])
+  assert.deepEqual(choices.actions.map(button => button.label), ["选 4", "选 5", "返回列表"])
+  assert.deepEqual(choices.windows.slice(2, 4), second.windows.slice(5, 7))
+  assert.equal(choices.windows[4].name, "账户余额")
   assert.match(choices.actions[1].confirm, /默认 ×1.*分组12 ×0/)
   assert.deepEqual((await plugin.auth.usage(getAuth)).actions, choices.actions)
   await assert.rejects(() => click(second.actions[0]), /失效/)
@@ -668,7 +713,8 @@ test("refresh handles a single remaining route and changes in the number of page
   const click = button => plugin.auth.action(getAuth, {}, button)
   fixture.groups.push({ id: 4, name: "备用" })
   const direct = await openPicker(plugin, getAuth)
-  assert.deepEqual(direct.actions.map(button => button.label), ["低价 ×0.5", "高速 ×2", "备用 倍率未知", "返回"])
+  assert.deepEqual(direct.actions.map(button => button.label), ["选 1", "选 2", "选 3", "返回"])
+  assert.deepEqual(direct.windows[4], { name: "3 · 倍率未知", display: "备用", aside: true })
   fixture.groups.push({ id: 5, name: "长文", rate_multiplier: 0 })
   const grouped = await plugin.auth.usage(getAuth)
   assert.deepEqual(grouped.actions.map(button => button.label), ["选 1–3", "选 4", "返回"])
@@ -681,7 +727,10 @@ test("refresh handles a single remaining route and changes in the number of page
   assert.deepEqual(last.actions.map(button => button.label), ["选 1", "回首页", "返回"])
   await click(last.actions[0])
   const single = await plugin.auth.usage(getAuth)
-  assert.deepEqual(single.actions.map(button => button.label), ["1. 末条 倍率未知", "返回列表"])
+  assert.deepEqual(single.actions.map(button => button.label), ["选 1", "返回列表"])
+  assert.deepEqual(single.windows[2], { name: "1 · 倍率未知", display: "末条", aside: true })
+  assert.equal(single.windows[4].name, "账户余额")
+  assert.match(single.actions[0].confirm, /末条 倍率未知/)
   fixture.groups.pop()
   const shrunk = await plugin.auth.usage(getAuth)
   assert.deepEqual(shrunk.actions.map(button => button.label), ["选 1–3", "选 4–6", "返回"])
@@ -701,7 +750,8 @@ test("rechecks the source, target, peak rate and personalized rate before writin
   const getAuth = fixture.record
   Object.assign(fixture.groups[1], { peak_rate_enabled: true, peak_start: "18:00", peak_end: "21:00", peak_rate_multiplier: 1.2 })
   const low = await pickRoute(plugin, getAuth, "低价")
-  assert.equal(low.label, "低价 ×0.5 · 分时")
+  assert.equal(low.label, "选 1")
+  assert.equal((await plugin.auth.usage(getAuth)).windows[2].name, "1 · ×0.5 · 分时")
   assert.match(low.confirm, /高峰 18:00–21:00 ×1.2/)
   fixture.rates[2] = 0.75
   await assert.rejects(() => plugin.auth.action(getAuth, {}, low), /倍率已变化/)
