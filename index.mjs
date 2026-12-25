@@ -484,10 +484,25 @@ export const BeiluoxiPlugin = async (input, options = {}) => {
 
   function checkinProgress(status) {
     const value = status?.weekly_bonus?.progress
-    if (typeof value !== "number" && !(typeof value === "string" && value.trim())) return []
+    if (typeof value !== "number" && !(typeof value === "string" && value.trim())) return
     const days = Number(value)
-    if (!Number.isInteger(days) || days < 0 || days > 7) return []
-    return [{ name: "七日签到", used: days * 100 / 7, amount: days, limit: 7, unit: "天", aside: true }]
+    if (!Number.isInteger(days) || days < 0 || days > 7) return
+    return { name: "七日签到", used: days * 100 / 7, amount: days, limit: 7, unit: "天", aside: true }
+  }
+
+  function accountWindows(profile, status, picking) {
+    const wallet = typeof profile.balance === "number" ? { name: "账户余额", balance: profile.balance, unit: "USD" } : undefined
+    const daily = { name: "每日签到", display: status ? statusMessage(status) : "暂时无法读取签到状态", aside: true }
+    const weekly = checkinProgress(status)
+    if (!picking) return [wallet, daily, weekly].filter(Boolean)
+
+    // Keep the wallet for routing and the weekly meter for tray actions.
+    // Magpie skips history for family windows. Separate families keep both
+    // meters on one row above the routes without a chart below them.
+    if (!wallet && !weekly) return []
+    if (wallet) wallet.family = wallet.name
+    if (weekly) weekly.family = weekly.name
+    return [wallet ?? daily, weekly ?? daily]
   }
 
   function accountCard(record, result) {
@@ -527,17 +542,10 @@ export const BeiluoxiPlugin = async (input, options = {}) => {
           groupSnapshot(current, context.signal).then(snapshot => ({ snapshot }), error => ({ error })),
         ])
         const card = accountCard(current, routeResult)
-        const accountWindows = [
-          ...(typeof profile.balance === "number" ? [{ name: "账户余额", balance: profile.balance, unit: "USD" }] : []),
-          { name: "每日签到", display: status ? statusMessage(status) : "暂时无法读取签到状态", aside: true },
-          ...checkinProgress(status),
-        ]
         return {
           user: profile.email || String(profile.id),
           plan: "北洛API",
-          // In Magpie's two-column grid the picker must start on a fresh row,
-          // even when the profile omits the balance or weekly progress.
-          windows: card.picking ? [...card.windows, ...accountWindows] : [...accountWindows, ...card.windows],
+          windows: [...accountWindows(profile, status, card.picking), ...card.windows],
           actions: card.picking ? card.actions : [
             ...card.actions,
             { id: "checkin-now", label: "立即签到" },
