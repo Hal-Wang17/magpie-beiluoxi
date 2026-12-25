@@ -13,9 +13,10 @@ import {
   modelEntry, modelIdFromRequest, provisionGroups,
 } from "./models.mjs"
 import {
-  findCurrentKey, groupId, groupName, keyGroupId, keyId, keyTail, selectGroupKeys,
+  findCurrentKey, groupId, keyGroupId, keyId, keyTail, selectGroupKeys,
   keyIsActive,
 } from "./routing.mjs"
+import { checkSelection, manageKeys, routeCard } from "./route-card.mjs"
 
 const PROVIDER = "beiluoxi"
 const DISPLAY_NAME = "北洛API"
@@ -156,7 +157,7 @@ export const BeiluoxiPlugin = async (input, options = {}) => {
   async function modelDirectory(record, route, signal) {
     const primaryId = String(route.primaryGroup ?? "")
     const availableGroups = route.groups.filter(group => typeof route.groupKeys[String(group.id)] === "string" && route.groupKeys[String(group.id)])
-      .sort((a, b) => Number(groupId(b) === primaryId) - Number(groupId(a) === primaryId))
+      .sort((a, b) => Number(String(groupId(b)) === primaryId) - Number(String(groupId(a)) === primaryId))
     const allCatalog = new Map(Object.entries(route.plaza ?? {}))
     const candidates = {}
     let firstError
@@ -197,139 +198,97 @@ export const BeiluoxiPlugin = async (input, options = {}) => {
 
   async function groupSnapshot(record, signal, preferredKeyId) {
     return withSession(record, async (token, current) => {
-      const [groups, keys] = await Promise.all([api.groups(token, signal), api.keys(token, signal)])
+      const [groups, keys, rates] = await Promise.all([
+        api.groups(token, signal),
+        api.keys(token, signal),
+        client.panel("/groups/rates", { token, signal, timeout: 3000 }).catch(() => ({})),
+      ])
       if (!apiKeyOf(current)) return { groups, keys, activeKey: null, sourceId: "", currentKey: "", keyId: "" }
       const activeKey = findCurrentKey(keys, apiKeyOf(current), preferredKeyId ?? mergedOf(current).keyId)
       const sourceId = keyGroupId(activeKey)
       if (!groups.some(group => groupId(group) === sourceId)) throw new Error("当前密钥的分组已不可用，请先在北洛网页检查")
       const activeKeyId = keyId(activeKey)
       if (activeKeyId === "") throw new Error("当前密钥缺少面板 ID，请重新登录后重试")
-      return { groups, keys, activeKey, sourceId, currentKey: apiKeyOf(current), keyId: activeKeyId }
+      return { groups, keys, rates, activeKey, sourceId, currentKey: apiKeyOf(current), keyId: activeKeyId }
     }, signal)
   }
 
-  function shortName(group) {
-    return group ? groupName(group).slice(0, 32) : "未知分组"
-  }
-
-  function routeActions(snapshot) {
-    return [
-      { id: "checkin-now", label: "立即签到" },
-      { id: "open-checkin", label: "打开签到页" },
-      { id: "route-select", label: snapshot ? "选择分组线路" : "管理分组线路" },
-      snapshot
-        ? { id: "route-confirm", label: "确认切换分组", confirm: "将当前账号使用的 API Key 切换到所选分组？该分组可能具有不同的计费倍率，请核对后确认。" }
-        : { id: "route-confirm", label: "打开密钥管理页" },
-    ]
-  }
-
-  function routeWindows(record, snapshot) {
-    const scope = scopeOf(record)
-    const selection = routeSelections.get(scope)
-    const windows = [{
-      name: "当前线路",
-      display: snapshot.activeKey
-        ? shortName(snapshot.groups.find(group => groupId(group) === snapshot.sourceId))
-        : "未匹配到当前密钥，请重新登录或刷新账号",
-      aside: true,
-    }]
-    if (!snapshot.activeKey) return windows
-    if (snapshot.groups.length < 2) {
-      if (!selection?.switching) routeSelections.delete(scope)
-      return windows
-    }
-    const targets = routeTargets(snapshot)
-    const currentSelection = selection?.currentKey === snapshot.currentKey && selection.keyId === snapshot.keyId
-    let targetId = currentSelection && targets.some(group => groupId(group) === selection.targetId)
-      ? selection.targetId : groupId(targets[0])
-    const target = targets.find(group => groupId(group) === targetId)
-    if (!target && !selection?.switching) {
+  function pickerFor(scope, record) {
+    const picker = routeSelections.get(scope)
+    if (picker?.switching) return picker
+    if (picker && (picker.expiresAt <= Date.now() || picker.currentKey !== apiKeyOf(record))) {
       routeSelections.delete(scope)
-      return windows
+      return
     }
-    routeSelections.set(scope, { currentKey: snapshot.currentKey, keyId: snapshot.keyId,
-      sourceId: snapshot.sourceId, targetId, switching: currentSelection && selection.switching === true })
-    if (target) {
-      windows.push({
-        name: "待切换线路",
-        display: `${shortName(target)}${targetId === snapshot.sourceId ? " · 已选当前线路" : ""} · 尾号 ${keyTail(snapshot.currentKey)} · 点击“选择分组线路”循环选择`,
-        aside: true,
-      })
-    }
-    return windows
+    return picker
   }
 
-  function routeTargets(snapshot) {
-    return [
-      ...snapshot.groups.filter(group => groupId(group) !== snapshot.sourceId),
-      ...snapshot.groups.filter(group => groupId(group) === snapshot.sourceId),
-    ]
+  function openPage(scope, record, page) {
+    routeSelections.set(scope, { currentKey: apiKeyOf(record), page, expiresAt: Date.now() + 5 * 60_000 })
   }
 
-  async function switchGroup(getAuth, signal) {
-    const record = latest(await getAuth())
+  async function routeAction(getAuth, record, id, signal) {
     const scope = scopeOf(record)
-    const selection = routeSelections.get(scope)
-    if (!selection || selection.currentKey !== apiKeyOf(record)) throw new Error("请先“查看用量”读取线路，再选择目标分组")
-    if (selection.switching) throw new Error("正在切换分组，请勿重复操作")
-    selection.switching = true
+    const picker = pickerFor(scope, record)
+    if (picker?.switching) throw new Error("正在切换线路，请勿重复操作")
+    if (id === "route-back") {
+      routeSelections.delete(scope)
+      return { message: "已返回账号卡片" }
+    }
+    if (id === "route-open") {
+      openPage(scope, record, 0)
+      return { message: "请选择目标线路" }
+    }
+    if (!picker?.prefix) throw new Error("线路选择已失效，请刷新账号卡片后重新选择")
+    if (id === `${picker.prefix}-next` && picker.next !== null) {
+      openPage(scope, record, picker.next)
+      return { message: `第 ${picker.next + 1} 页` }
+    }
+    const target = picker.visible.find((_, slot) => id === `${picker.prefix}-${slot}`)
+    if (!target) throw new Error("线路选择已失效，请刷新账号卡片后重新选择")
+    picker.switching = true
     try {
       return await serializeRoutes(scope, async () => {
         const current = latest(await getAuth())
-        const pending = routeSelections.get(scope)
-        if (!pending?.switching || pending.currentKey !== selection.currentKey || pending.keyId !== selection.keyId ||
-          pending.sourceId !== selection.sourceId || pending.targetId !== selection.targetId || selection.currentKey !== apiKeyOf(current)) {
-          throw new Error("选择已失效，请重新查看用量并选择目标分组")
+        if (scopeOf(current) !== scope || picker.currentKey !== apiKeyOf(current) || picker.expiresAt <= Date.now()) {
+          throw new Error("线路选择已失效，请刷新账号卡片后重新选择")
         }
-        const snapshot = await groupSnapshot(current, signal, selection.keyId)
-        if (snapshot.currentKey !== selection.currentKey || snapshot.sourceId !== selection.sourceId || snapshot.keyId !== selection.keyId) throw new Error("密钥或当前分组已变化，请重新查看用量")
-        const target = snapshot.groups.find(group => groupId(group) === selection.targetId)
-        if (!target) {
-          const remaining = snapshot.groups.filter(group => groupId(group) !== snapshot.sourceId)
-          if (!remaining.length) {
-            routeSelections.delete(scope)
-            return { message: "当前账号没有其他可用分组，可在密钥管理页查看或调整分组。", url: `${panelBase}/keys` }
-          }
-          throw new Error("目标分组已不存在，请重新选择")
-        }
-        if (snapshot.sourceId === selection.targetId) {
-          return { message: `密钥尾号 ${keyTail(snapshot.currentKey)} 已在「${shortName(target)}」分组，无需切换。` }
-        }
+        const snapshot = await groupSnapshot(current, signal, picker.keyId)
+        checkSelection(snapshot, picker, target)
         const updated = await withSession(current, async (token, active) => {
-          if (scopeOf(active) !== scope || apiKeyOf(active) !== selection.currentKey) {
+          if (scopeOf(active) !== scope || apiKeyOf(active) !== picker.currentKey) {
             throw new Error("账号或当前 API Key 已变化，请重新选择目标分组")
           }
-          await api.updateKeyGroup(token, snapshot.keyId, selection.targetId, signal)
+          await api.updateKeyGroup(token, snapshot.keyId, target.id, signal)
           return active
         }, signal)
         const saved = await withSession(updated, async (token, active) => {
-          if (scopeOf(active) !== scope || apiKeyOf(active) !== selection.currentKey) {
+          if (scopeOf(active) !== scope || apiKeyOf(active) !== picker.currentKey) {
             throw new Error("密钥已修改，但账号或当前 API Key 已变化，请重新读取线路")
           }
           const [groups, keys] = await Promise.all([api.groups(token, signal), api.keys(token, signal)])
-          const moved = findCurrentKey(keys, snapshot.currentKey, snapshot.keyId, selection.targetId)
-          if (!groups.some(group => groupId(group) === selection.targetId)) throw new Error("密钥已修改，但目标线路已不可用，请重新查看用量")
-          if (keyGroupId(moved) !== selection.targetId) throw new Error("服务端未确认密钥已切换到目标分组，请刷新用量核对")
+          const moved = findCurrentKey(keys, snapshot.currentKey, snapshot.keyId, target.id)
+          if (!groups.some(group => groupId(group) === target.id)) throw new Error("密钥已修改，但目标线路已不可用，请重新查看用量")
+          if (keyGroupId(moved) !== target.id) throw new Error("服务端未确认密钥已切换到目标分组，请刷新用量核对")
           const base = await loadRoutes(active) ?? { groups: [], groupKeys: {}, modelGroups: {}, plaza: {} }
-          const route = { ...base, groups, groupKeys: selectGroupKeys(base.groupKeys, snapshot.currentKey, snapshot.sourceId, selection.targetId), primaryGroup: selection.targetId }
+          const route = { ...base, groups, groupKeys: selectGroupKeys(base.groupKeys, snapshot.currentKey, snapshot.sourceId, target.id), primaryGroup: target.id }
           await persist(active, { route })
           return route
         }, signal)
         let refreshError
         try {
           const currentRecord = latest(await getAuth())
-          if (scopeOf(currentRecord) !== scope || apiKeyOf(currentRecord) !== selection.currentKey) {
+          if (scopeOf(currentRecord) !== scope || apiKeyOf(currentRecord) !== picker.currentKey) {
             throw new Error("账号或当前 API Key 已变化，线路已保存，请重新读取模型目录")
           }
           const directory = await modelDirectory(currentRecord, saved, signal)
           await persist(currentRecord, { route: directory.route })
         } catch (error) { refreshError = error }
-        return { message: `已将密钥尾号 ${keyTail(snapshot.currentKey)} 切换到「${shortName(target)}」${refreshError ? "。线路已保存，请稍后刷新模型目录" : "，模型路由已更新"}。请刷新用量查看当前线路。` }
+        routeSelections.delete(scope)
+        return { message: `已将密钥尾号 ${keyTail(snapshot.currentKey)} 切换到「${target.name}」${refreshError ? "。线路已保存，请稍后刷新模型目录" : "，模型路由已更新"}。` }
       })
     } finally {
-      const current = routeSelections.get(scope)
-      if (current?.currentKey === selection.currentKey && current.keyId === selection.keyId &&
-        current.sourceId === selection.sourceId && current.targetId === selection.targetId) routeSelections.delete(scope)
+      picker.switching = false
     }
   }
 
@@ -514,6 +473,29 @@ export const BeiluoxiPlugin = async (input, options = {}) => {
     }
   }
 
+  function checkinProgress(status) {
+    const value = status?.weekly_bonus?.progress
+    if (typeof value !== "number" && !(typeof value === "string" && value.trim())) return []
+    const days = Number(value)
+    if (!Number.isInteger(days) || days < 0 || days > 7) return []
+    return [{ name: "七日签到", used: days * 100 / 7, amount: days, limit: 7, unit: "天", aside: true }]
+  }
+
+  function accountCard(record, result) {
+    const scope = scopeOf(record)
+    const picker = pickerFor(scope, record)
+    if (result.error) {
+      return {
+        windows: [{ name: "分组线路", display: `暂时无法读取：${result.error.message ?? "请稍后刷新"}`, aside: true }],
+        actions: picker ? [{ id: "route-back", label: "返回" }] : [manageKeys],
+      }
+    }
+    const card = routeCard(result.snapshot, picker?.switching ? undefined : picker)
+    if (picker?.switching) card.actions = []
+    else if (picker && !card.picking) routeSelections.delete(scope)
+    return card
+  }
+
   async function usage(getAuth, _provider, context = {}) {
     const record = latest(await getAuth())
     if (!record) return { error: "账号未登录", windows: [] }
@@ -525,29 +507,31 @@ export const BeiluoxiPlugin = async (input, options = {}) => {
           { name: "每日签到", display: "请使用浏览器网页登录或网页令牌登录后启用", aside: true },
           { name: "分组线路", display: "请使用网页登录后切换当前 API Key 的分组", aside: true },
         ],
-        actions: routeActions(),
+        actions: [manageKeys, { id: "open-checkin", label: "打开签到页" }],
       }
     }
     try {
       return await withSession(record, async (token, current) => {
         const [profile, status, routeResult] = await Promise.all([
           api.profile(token, context.signal),
-          api.checkinStatus(token, context.signal),
+          api.checkinStatus(token, context.signal).catch(() => undefined),
           groupSnapshot(current, context.signal).then(snapshot => ({ snapshot }), error => ({ error })),
         ])
-        const snapshot = routeResult.snapshot
-        const targets = !routeResult.error && snapshot.groups.some(group => groupId(group) !== snapshot.sourceId)
+        const card = accountCard(current, routeResult)
         return {
           user: profile.email || String(profile.id),
           plan: "北洛API",
           windows: [
             ...(typeof profile.balance === "number" ? [{ name: "账户余额", balance: profile.balance, unit: "USD" }] : []),
-            ...(status ? [{ name: "每日签到", display: statusMessage(status), aside: true }] : []),
-            { name: "本周签到进度", amount: status?.weekly_bonus?.progress ?? 0, unit: "/ 7 天", aside: true },
-            ...(snapshot ? routeWindows(current, snapshot) : []),
-            ...(routeResult.error ? [{ name: "分组线路", display: `暂时无法读取：${routeResult.error?.message ?? "请稍后刷新"}`, aside: true }] : []),
+            { name: "每日签到", display: status ? statusMessage(status) : "暂时无法读取签到状态", aside: true },
+            ...checkinProgress(status),
+            ...card.windows,
           ],
-          actions: routeActions(!routeResult.error && targets ? snapshot : undefined),
+          actions: card.picking ? card.actions : [
+            ...card.actions,
+            { id: "checkin-now", label: "立即签到" },
+            { id: "open-checkin", label: "打开签到页" },
+          ],
         }
       }, context.signal)
     } catch (error) {
@@ -582,38 +566,10 @@ export const BeiluoxiPlugin = async (input, options = {}) => {
 
   async function action(getAuth, _provider, { id, signal } = {}) {
     if (id === "open-checkin") return { url: `${panelBase}/daily-checkin`, message: "已打开北洛API 每日签到页面" }
+    if (id === "route-manage") return { url: `${panelBase}/keys`, message: "请在北洛网页中管理密钥分组" }
     const record = latest(await getAuth())
-    if (!panelTokenOf(record)) {
-      if (id === "route-select" || id === "route-confirm") {
-        return { message: "仅 API Key 登录不包含网页会话。请使用浏览器网页登录或网页令牌登录后切换分组，也可在网页中管理密钥。", url: `${panelBase}/keys` }
-      }
-      throw new Error("请先使用浏览器网页登录或网页令牌登录")
-    }
-    if (id === "route-select") {
-      const scope = scopeOf(record)
-      return serializeRoutes(scope, async () => {
-        const current = latest(await getAuth())
-        const snapshot = await groupSnapshot(current, signal)
-        const targets = routeTargets(snapshot)
-        if (targets.length < 2) {
-          routeSelections.delete(scope)
-          return { message: "当前账号没有其他可用分组，可在密钥管理页查看或调整分组。", url: `${panelBase}/keys` }
-        }
-        const selection = routeSelections.get(scope)
-        if (selection?.switching) throw new Error("正在切换分组，请稍后再选择线路")
-        const currentIndex = selection?.currentKey === snapshot.currentKey && selection.keyId === snapshot.keyId &&
-          selection.sourceId === snapshot.sourceId
-          ? targets.findIndex(group => groupId(group) === selection.targetId) : -1
-        const target = targets[(currentIndex + 1) % targets.length]
-        routeSelections.set(scope, { currentKey: snapshot.currentKey, keyId: snapshot.keyId,
-          sourceId: snapshot.sourceId, targetId: groupId(target), switching: false })
-        return { message: `已选择「${shortName(target)}」。请刷新用量核对线路，再点击“确认切换分组”。不同分组可能有不同计费倍率。` }
-      })
-    }
-    if (id === "route-confirm" && !routeSelections.has(scopeOf(record))) {
-      return { message: "请先查看用量并选择目标分组。当前没有其他可选线路时，可在网页密钥管理中查看或调整分组。", url: `${panelBase}/keys` }
-    }
-    if (id === "route-confirm") return switchGroup(getAuth, signal)
+    if (!panelTokenOf(record)) throw new Error("请先使用浏览器网页登录或网页令牌登录")
+    if (id?.startsWith("route-")) return routeAction(getAuth, record, id, signal)
     if (id !== "checkin-now") throw new Error(`未知操作：${id}`)
     return withSession(record, token => claimRewards(api, token, { autoWeekly: true, signal })
       .then(result => ({ message: result.message })), signal)

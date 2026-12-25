@@ -1,6 +1,6 @@
 {
   "name": "magpie-beiluoxi",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "北洛API provider for Magpie, with model discovery and daily check-in rewards.",
   "repository": {
     "type": "git",
@@ -25,6 +25,7 @@
     "models.mjs",
     "rewards.mjs",
     "routing.mjs",
+    "route-card.mjs",
     "session.mjs",
     "assets/",
     "README.md",
