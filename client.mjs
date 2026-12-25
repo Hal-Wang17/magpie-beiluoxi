@@ -123,7 +123,7 @@ function combinedSignal(signal, timeout) {
 export function siteClient({
   panelBase = "https://beiluoxi.xyz",
   baseUrl = "https://beiluoxi.top/v1",
-  userAgent = "magpie-beiluoxi/0.4.0",
+  userAgent = "magpie-beiluoxi/0.4.1",
   fetchImpl = globalThis.fetch,
 } = {}) {
   const panel = normalizeBase(panelBase)

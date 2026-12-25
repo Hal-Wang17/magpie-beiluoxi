@@ -36,7 +36,13 @@ async function mockTransport(input, init = {}) {
     assert.equal(headers.get("authorization"), "Bearer mock-panel")
     return ok({ id: 1, email: "offline@example.test", balance: 3 })
   }
-  if (path === "/api/v1/groups/available") return ok([{ id: 1, name: "默认", rate_multiplier: 1 }, { id: 2, name: "低价", rate_multiplier: 0.5 }])
+  if (path === "/api/v1/groups/available") {
+    const groups = [{ id: 1, name: "默认", rate_multiplier: 1 }, { id: 2, name: "低价", rate_multiplier: 0.5 }]
+    if (globalThis.mockKeyGroup === 2) {
+      for (let id = 3; id <= 39; id++) groups.push({ id, name: `线路${id}`, rate_multiplier: 0.1 })
+    }
+    return ok(groups)
+  }
   if (path === "/api/v1/groups/rates") return ok({ 2: 0.4 })
   if (path === "/api/v1/keys") {
     if (init.method === "POST") {
@@ -157,7 +163,7 @@ test("real Magpie host loads the package and completes login, models, inference,
     await chat(false)
     await chat(true)
     const initialUsage = await rpc("usage", { provider, account })
-    assert.equal(initialUsage.actions[0].label, "切换线路 · 默认 ×1")
+    assert.deepEqual(initialUsage.actions.map(item => item.label), ["切换线路", "立即签到"])
     assert.equal(initialUsage.windows.find(window => window.name === "七日签到").limit, 7)
     await rpc("action", { provider, account, id: "route-open" })
     const list = await rpc("usage", { provider, account })
@@ -167,7 +173,7 @@ test("real Magpie host loads the package and completes login, models, inference,
     const switched = await rpc("action", { provider, account, id: target.id })
     assert.match(switched.message, /低价/)
     const changed = await rpc("usage", { provider, account })
-    assert.equal(changed.actions[0].label, "切换线路 · 低价 ×0.4")
+    assert.equal(changed.actions[0].label, "切换线路")
     assert.match(changed.windows.find(window => window.name === "当前线路").display, /低价 ×0.4/)
     await assert.rejects(() => rpc("action", { provider, account, id: target.id }))
     const updated = JSON.parse(await readFile(join(directory, "plugin-auth.json"), "utf8"))[account]
@@ -178,8 +184,19 @@ test("real Magpie host loads the package and completes login, models, inference,
     await chat(false)
     await chat(true)
     await rpc("action", { provider, account, id: "route-open" })
-    const original = (await rpc("usage", { provider, account })).actions[0]
-    assert.equal(original.label, "默认 ×1")
+    const routes = await rpc("usage", { provider, account })
+    assert.deepEqual(routes.actions.map(item => item.label), ["选 1–3", "选 4–6", "下一页", "返回"])
+    assert.equal(routes.windows.find(window => window.name === "可选线路").display, "第 1/7 页 · 共 38 条")
+    const rows = routes.windows.filter(window => /^[1-6]$/.test(window.name))
+    assert.equal(rows.length, 6)
+    assert.equal(rows[0].display, "默认 ×1")
+    assert.equal(rows[5].display, "线路7 ×0.1")
+    await rpc("action", { provider, account, id: routes.actions[0].id })
+    const choices = await rpc("usage", { provider, account })
+    assert.deepEqual(choices.actions.map(item => item.label), ["1. 默认 ×1", "2. 线路3 ×0.1", "3. 线路4 ×0.1", "返回列表"])
+    await assert.rejects(() => rpc("action", { provider, account, id: routes.actions[2].id }))
+    const original = choices.actions[0]
+    assert.match(original.confirm, /低价 ×0.4.*默认 ×1/)
     const switchedBack = await rpc("action", { provider, account, id: original.id })
     assert.match(switchedBack.message, /默认/)
     await chat(false)
@@ -188,8 +205,9 @@ test("real Magpie host loads the package and completes login, models, inference,
     assert.ok(usage.windows.some(window => window.name === "每日签到"))
     const checkin = await rpc("checkin", { provider, account })
     assert.equal(checkin.outcome, "claimed")
-    const action = await rpc("action", { provider, account, id: "open-checkin" })
-    assert.equal(action.url, "https://beiluoxi.xyz/daily-checkin")
+    await assert.rejects(() => rpc("action", { provider, account, id: "open-checkin" }))
+    const action = await rpc("action", { provider, account, id: "checkin-now" })
+    assert.equal(action.message, "每日奖励 $0.01，当前七日进度 0/7")
   } finally {
     await close()
     await rm(directory, { recursive: true, force: true })

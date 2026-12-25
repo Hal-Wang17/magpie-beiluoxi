@@ -342,7 +342,7 @@ test("session parser rejects invalid refresh tokens and configuration has the ch
 test("package manifest exposes 北洛API as the Magpie display name", () => {
   const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"))
   assert.equal(pkg.name, "magpie-beiluoxi")
-  assert.equal(pkg.version, "0.4.0")
+  assert.equal(pkg.version, "0.4.1")
   assert.equal(pkg.magpie.name, "北洛API")
   assert.equal(pkg.repository.url, "git+https://github.com/Hal-Wang17/magpie-beiluoxi.git")
   assert.ok(pkg.files.includes("routing.mjs"))
@@ -504,7 +504,8 @@ test("the account card shows rates, selects a route by name and restores the ori
   const getAuth = fixture.record
   const usage = await plugin.auth.usage(getAuth)
   assert.match(usage.windows.find(window => window.name === "当前线路").display, /默认 ×1 · 尾号 rent/)
-  assert.deepEqual(usage.actions.map(button => button.label), ["切换线路 · 默认 ×1", "立即签到", "打开签到页"])
+  assert.deepEqual(usage.actions.map(button => button.label), ["切换线路", "立即签到"])
+  await assert.rejects(() => plugin.auth.action(getAuth, {}, { id: "open-checkin" }), /未知操作/)
   const progress = usage.windows.find(window => window.name === "七日签到")
   assert.deepEqual(progress, { name: "七日签到", amount: 1, limit: 7, used: 100 / 7, unit: "天", aside: true })
   const picker = await openPicker(plugin, getAuth)
@@ -523,7 +524,9 @@ test("the account card shows rates, selects a route by name and restores the ori
   assert.equal(fixture.record().auth.routes.groupKeys["3"], "sk-current")
   assert.equal(fixture.record().auth.routes.groupKeys["2"], "sk-other")
   assert.equal(candidateKeys(fixture.record(), "gpt-5.2")[0], "sk-current")
-  assert.equal((await plugin.auth.usage(getAuth)).actions[0].label, "切换线路 · 高速 ×2")
+  const updated = await plugin.auth.usage(getAuth)
+  assert.equal(updated.actions[0].label, "切换线路")
+  assert.match(updated.windows.find(window => window.name === "当前线路").display, /高速 ×2/)
   await assert.rejects(() => plugin.auth.action(getAuth, {}, high), /失效/)
   const original = await pickRoute(plugin, getAuth, "默认")
   const restored = await plugin.auth.action(getAuth, {}, original)
@@ -559,36 +562,113 @@ test("route labels distinguish duplicate and shortened names within Magpie's lim
     assert.match(action.confirm, /高峰 08:00–20:00.*共用/)
   }
   await plugin.auth.action(fixture.record, {}, updated.actions.at(-1))
-  const current = (await plugin.auth.usage(fixture.record)).actions[0].label
-  assert.ok(current.length <= 40 && current.isWellFormed())
+  const current = await plugin.auth.usage(fixture.record)
+  assert.equal(current.actions[0].label, "切换线路")
+  assert.ok(current.windows.find(window => window.name === "当前线路").display.isWellFormed())
   assert.deepEqual(fixture.updates, [])
 })
 
-test("pagination respects four slots, rejects previous pages, wraps around and returns without changing a key", async () => {
+test("six routes per page keep names and prices separate from navigation through the last page", async () => {
   const fixture = routeFixture()
   const plugin = await fixture.plugin
   const getAuth = fixture.record
-  fixture.groups.push({ id: 4, name: "备用" })
-  const unpaged = await openPicker(plugin, getAuth)
-  assert.deepEqual(unpaged.actions.map(button => button.label), ["低价 ×0.5", "高速 ×2", "备用 倍率未知", "返回"])
-  fixture.groups.push({ id: 5, name: "长文", rate_multiplier: 0 }, { id: 6, name: "通用" })
-  const first = await plugin.auth.usage(getAuth)
-  assert.deepEqual(first.actions.map(button => button.label), ["低价 ×0.5", "高速 ×2", "下一页 1/3", "返回"])
-  await assert.rejects(() => plugin.auth.action(getAuth, {}, unpaged.actions[0]), /失效/)
-  await plugin.auth.action(getAuth, {}, first.actions[2])
-  await assert.rejects(() => plugin.auth.action(getAuth, {}, first.actions[0]), /失效/)
-  const second = await plugin.auth.usage(getAuth)
-  assert.deepEqual(second.actions.map(button => button.label), ["备用 倍率未知", "长文 ×0", "下一页 2/3", "返回"])
-  await plugin.auth.action(getAuth, {}, second.actions[2])
-  const last = await plugin.auth.usage(getAuth)
-  assert.deepEqual(last.actions.map(button => button.label), ["通用 倍率未知", "回首页 3/3", "返回"])
-  await plugin.auth.action(getAuth, {}, last.actions[1])
-  const again = await plugin.auth.usage(getAuth)
-  assert.notEqual(again.actions[0].id, first.actions[0].id)
-  assert.equal(again.actions[0].label, first.actions[0].label)
-  await plugin.auth.action(getAuth, {}, again.actions.at(-1))
-  await assert.rejects(() => plugin.auth.action(getAuth, {}, again.actions[1]), /失效/)
+  const click = button => plugin.auth.action(getAuth, {}, button)
+  fixture.groups.push(
+    { id: 365, name: "客服Pro-全模型专供不降智版超长分组", rate_multiplier: 0.12 },
+    { id: 366, name: "GPT-Pro【企业】", rate_multiplier: 0.25 },
+    ...Array.from({ length: 34 }, (_, i) => ({ id: i + 5, name: `线路${i + 5}`, rate_multiplier: 1 })),
+  )
+  let card = await openPicker(plugin, getAuth)
+  const first = card.actions[0]
+  const seen = []
+  for (let page = 1; page <= 7; page++) {
+    const header = card.windows.find(window => window.name === "可选线路")
+    assert.equal(header.display, `第 ${page}/7 页 · 共 38 条`)
+    const rows = card.windows.filter(window => /^[1-6]$/.test(window.name))
+    assert.equal(rows.length, page === 7 ? 2 : 6)
+    assert.deepEqual(rows.map(row => row.name), rows.map((_, i) => String(i + 1)))
+    seen.push(...rows.map(row => row.display))
+    const labels = page === 7 ? ["选 1–2", "回首页", "返回"] : ["选 1–3", "选 4–6", "下一页", "返回"]
+    assert.deepEqual(card.actions.map(button => button.label), labels)
+    assert.ok(card.actions.every(button => !button.confirm))
+    if (page === 1) {
+      assert.match(rows[2].display, /客服Pro.*… #365 ×0.12/)
+      assert.equal(rows[3].display, "GPT-Pro【企业】 ×0.25")
+      await assert.rejects(() => click({ id: first.id.replace(/range-0$/, "0") }), /失效/)
+    }
+    await click(card.actions.at(-2))
+    await assert.rejects(() => click(first), /失效/)
+    card = await plugin.auth.usage(getAuth)
+  }
+  assert.equal(new Set(seen).size, 38)
+  assert.notEqual(card.actions[0].id, first.id)
+  assert.equal(card.actions[0].label, first.label)
+  await click(card.actions.at(-1))
+  await assert.rejects(() => click(card.actions[1]), /失效/)
   assert.equal((await plugin.auth.usage(getAuth)).actions[0].id, "route-open")
+  assert.deepEqual(fixture.updates, [])
+})
+
+test("a range opens numbered choices on its own page, supports Back and writes only the confirmed group", async () => {
+  const fixture = routeFixture()
+  const plugin = await fixture.plugin
+  const getAuth = fixture.record
+  const click = button => plugin.auth.action(getAuth, {}, button)
+  fixture.groups.push(...Array.from({ length: 9 }, (_, i) => ({ id: i + 4, name: `分组${i + 4}`, rate_multiplier: 0 })))
+  const first = await openPicker(plugin, getAuth)
+  await click(first.actions[2])
+  const second = await plugin.auth.usage(getAuth)
+  assert.deepEqual(second.actions.map(button => button.label), ["选 1–3", "选 4–5", "回首页", "返回"])
+  await click(second.actions[1])
+  const choices = await plugin.auth.usage(getAuth)
+  assert.deepEqual(choices.actions.map(button => button.label), ["4. 分组11 ×0", "5. 分组12 ×0", "返回列表"])
+  assert.match(choices.actions[1].confirm, /默认 ×1.*分组12 ×0/)
+  assert.deepEqual((await plugin.auth.usage(getAuth)).actions, choices.actions)
+  await assert.rejects(() => click(second.actions[0]), /失效/)
+  await assert.rejects(() => click({ id: choices.actions[0].id.replace(/-0$/, "-next") }), /失效/)
+  await click(choices.actions.at(-1))
+  const again = await plugin.auth.usage(getAuth)
+  assert.deepEqual(again.windows, second.windows)
+  await assert.rejects(() => click(choices.actions[1]), /失效/)
+  await click(again.actions[1])
+  const selection = await plugin.auth.usage(getAuth)
+  assert.deepEqual(fixture.updates, [])
+  await click(selection.actions[1])
+  assert.deepEqual(fixture.updates, [{ group_id: 12 }])
+  assert.equal((await plugin.auth.usage(getAuth)).actions[0].label, "切换线路")
+})
+
+test("refresh handles a single remaining route and changes in the number of pages or ranges", async () => {
+  const fixture = routeFixture()
+  const plugin = await fixture.plugin
+  const getAuth = fixture.record
+  const click = button => plugin.auth.action(getAuth, {}, button)
+  fixture.groups.push({ id: 4, name: "备用" })
+  const direct = await openPicker(plugin, getAuth)
+  assert.deepEqual(direct.actions.map(button => button.label), ["低价 ×0.5", "高速 ×2", "备用 倍率未知", "返回"])
+  fixture.groups.push({ id: 5, name: "长文", rate_multiplier: 0 })
+  const grouped = await plugin.auth.usage(getAuth)
+  assert.deepEqual(grouped.actions.map(button => button.label), ["选 1–3", "选 4", "返回"])
+  await assert.rejects(() => click(direct.actions[0]), /失效/)
+  fixture.groups.push({ id: 6, name: "通用" }, { id: 7, name: "备用二" }, { id: 8, name: "末条" })
+  const first = await plugin.auth.usage(getAuth)
+  await assert.rejects(() => click(grouped.actions[1]), /失效/)
+  await click(first.actions[2])
+  const last = await plugin.auth.usage(getAuth)
+  assert.deepEqual(last.actions.map(button => button.label), ["选 1", "回首页", "返回"])
+  await click(last.actions[0])
+  const single = await plugin.auth.usage(getAuth)
+  assert.deepEqual(single.actions.map(button => button.label), ["1. 末条 倍率未知", "返回列表"])
+  fixture.groups.pop()
+  const shrunk = await plugin.auth.usage(getAuth)
+  assert.deepEqual(shrunk.actions.map(button => button.label), ["选 1–3", "选 4–6", "返回"])
+  await assert.rejects(() => click(single.actions[0]), /失效/)
+  await click(shrunk.actions[1])
+  const secondRange = await plugin.auth.usage(getAuth)
+  fixture.groups.splice(4)
+  const restored = await plugin.auth.usage(getAuth)
+  assert.deepEqual(restored.actions.map(button => button.label), direct.actions.map(button => button.label))
+  await assert.rejects(() => click(secondRange.actions[0]), /失效/)
   assert.deepEqual(fixture.updates, [])
 })
 
@@ -720,7 +800,7 @@ test("missing alternatives and API-key-only sessions have a web management fallb
   const keyOnly = { key: "sk-only", auth: { userId: "key:only" } }
   const keyUsage = await plugin.auth.usage(async () => keyOnly)
   assert.ok(keyUsage.windows.some(window => window.name === "分组线路"))
-  assert.equal(keyUsage.actions[0].id, "route-manage")
+  assert.deepEqual(keyUsage.actions.map(action => action.id), ["route-manage"])
   const fallback = await plugin.auth.action(async () => keyOnly, {}, { id: "route-manage" })
   assert.equal(fallback.url, "https://beiluoxi.xyz/keys")
 })

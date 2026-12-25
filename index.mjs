@@ -223,8 +223,8 @@ export const BeiluoxiPlugin = async (input, options = {}) => {
     return picker
   }
 
-  function openPage(scope, record, page) {
-    routeSelections.set(scope, { currentKey: apiKeyOf(record), page, expiresAt: Date.now() + 5 * 60_000 })
+  function openPage(scope, record, page, offset = null) {
+    routeSelections.set(scope, { currentKey: apiKeyOf(record), page, offset, expiresAt: Date.now() + 5 * 60_000 })
   }
 
   async function routeAction(getAuth, record, id, signal) {
@@ -240,6 +240,15 @@ export const BeiluoxiPlugin = async (input, options = {}) => {
       return { message: "请选择目标线路" }
     }
     if (!picker?.prefix) throw new Error("线路选择已失效，请刷新账号卡片后重新选择")
+    if (id === `${picker.prefix}-list` && picker.offset !== null) {
+      openPage(scope, record, picker.page)
+      return { message: `已返回第 ${picker.page + 1} 页` }
+    }
+    const offset = picker.ranges.find(start => id === `${picker.prefix}-range-${start}`)
+    if (offset !== undefined) {
+      openPage(scope, record, picker.page, offset)
+      return { message: "请选择目标线路" }
+    }
     if (id === `${picker.prefix}-next` && picker.next !== null) {
       openPage(scope, record, picker.next)
       return { message: `第 ${picker.next + 1} 页` }
@@ -507,7 +516,7 @@ export const BeiluoxiPlugin = async (input, options = {}) => {
           { name: "每日签到", display: "请使用浏览器网页登录或网页令牌登录后启用", aside: true },
           { name: "分组线路", display: "请使用网页登录后切换当前 API Key 的分组", aside: true },
         ],
-        actions: [manageKeys, { id: "open-checkin", label: "打开签到页" }],
+        actions: [manageKeys],
       }
     }
     try {
@@ -530,7 +539,6 @@ export const BeiluoxiPlugin = async (input, options = {}) => {
           actions: card.picking ? card.actions : [
             ...card.actions,
             { id: "checkin-now", label: "立即签到" },
-            { id: "open-checkin", label: "打开签到页" },
           ],
         }
       }, context.signal)
@@ -565,7 +573,6 @@ export const BeiluoxiPlugin = async (input, options = {}) => {
   }
 
   async function action(getAuth, _provider, { id, signal } = {}) {
-    if (id === "open-checkin") return { url: `${panelBase}/daily-checkin`, message: "已打开北洛API 每日签到页面" }
     if (id === "route-manage") return { url: `${panelBase}/keys`, message: "请在北洛网页中管理密钥分组" }
     const record = latest(await getAuth())
     if (!panelTokenOf(record)) throw new Error("请先使用浏览器网页登录或网页令牌登录")

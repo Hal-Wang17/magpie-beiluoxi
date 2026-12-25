@@ -3,6 +3,10 @@ import { groupId, groupName, keyTail } from "./routing.mjs"
 
 export const manageKeys = { id: "route-manage", label: "打开密钥管理页" }
 
+// Magpie keeps four buttons. Two ranges leave space for paging and Back.
+const rangeSize = 3
+const pageSize = 2 * rangeSize
+
 function rateNumber(value) {
   if (typeof value !== "number" && !(typeof value === "string" && value.trim())) return
   const rate = Number(value)
@@ -54,8 +58,7 @@ function lines(snapshot) {
     names.add(route.name)
   }
   for (const route of groups) {
-    const prefixLength = route.id === snapshot.sourceId ? "切换线路 · ".length : 0
-    const room = 40 - prefixLength - priceLabel(route).length
+    const room = 40 - priceLabel(route).length
     if (duplicates.has(route.name) || route.name.length > Math.min(16, room)) {
       route.tag = ` #${route.id}`
     }
@@ -66,6 +69,11 @@ function lines(snapshot) {
   }
 }
 
+function rangeLabel(start, count) {
+  const end = Math.min(start + rangeSize, count)
+  return end === start + 1 ? String(end) : `${start + 1}–${end}`
+}
+
 export function routeCard(snapshot, picker) {
   if (!snapshot.activeKey) {
     return { windows: [{ name: "当前线路", display: "未匹配到当前密钥，请重新登录或刷新账号", aside: true }], actions: [manageKeys] }
@@ -74,33 +82,56 @@ export function routeCard(snapshot, picker) {
   const tail = keyTail(snapshot.currentKey)
   const windows = [{ name: "当前线路", display: `${detail(current)} · 尾号 ${tail}`, aside: true }]
   if (!targets.length) return { windows, actions: [manageKeys] }
-  if (!picker) return { windows, actions: [{ id: "route-open", label: label(current, "切换线路 · ") }] }
+  if (!picker) return { windows, actions: [{ id: "route-open", label: "切换线路" }] }
 
-  // Magpie keeps four actions. Leave space for Back and, when needed, Next.
-  const size = targets.length > 3 ? 2 : 3
-  const pages = Math.ceil(targets.length / size)
+  const pages = Math.ceil(targets.length / pageSize)
   const page = Math.min(picker.page, pages - 1)
-  const visible = targets.slice(page * size, (page + 1) * size)
-  const signature = JSON.stringify([snapshot.keyId, current, page, pages, visible])
+  const rows = targets.slice(page * pageSize, (page + 1) * pageSize)
+  const grouped = targets.length > rangeSize
+  const starts = [0, rangeSize].filter(start => start < rows.length)
+  const offset = grouped && page === picker.page && starts.includes(picker.offset) ? picker.offset : null
+  const browsing = grouped && offset === null
+  const signature = JSON.stringify([snapshot.keyId, current, page, targets.length, rows, offset])
   if (picker.signature !== signature) {
     picker.signature = signature
     picker.prefix = `route-${randomBytes(6).toString("hex")}`
     picker.page = page
+    picker.offset = offset
     picker.keyId = snapshot.keyId
     picker.current = current
-    picker.visible = visible
-    picker.next = pages > 1 ? (page + 1) % pages : null
+    picker.ranges = browsing ? starts : []
+    picker.visible = browsing ? [] : rows.slice(offset ?? 0, (offset ?? 0) + rangeSize)
+    picker.next = browsing && pages > 1 ? (page + 1) % pages : null
   }
-  const actions = visible.map((target, slot) => ({
+
+  const pageLabel = `第 ${page + 1}/${pages} 页`
+  if (browsing) {
+    windows.push({ name: "可选线路", display: `${pageLabel} · 共 ${targets.length} 条`, aside: true })
+    for (const [index, route] of rows.entries()) {
+      windows.push({ name: String(index + 1), display: label(route), aside: true })
+    }
+    const actions = picker.ranges.map(start => ({
+      id: `${picker.prefix}-range-${start}`,
+      label: `选 ${rangeLabel(start, rows.length)}`,
+    }))
+    if (picker.next !== null) {
+      actions.push({ id: `${picker.prefix}-next`, label: picker.next ? "下一页" : "回首页" })
+    }
+    actions.push({ id: "route-back", label: "返回" })
+    return { windows, actions, picking: true }
+  }
+
+  const actions = picker.visible.map((target, slot) => ({
     id: `${picker.prefix}-${slot}`,
-    label: label(target),
+    label: label(target, grouped ? `${offset + slot + 1}. ` : ""),
     confirm: `将密钥尾号 ${tail} 从「${detail(current)}」切换到「${detail(target)}」？共用这把密钥的工具会一起切换，可用模型可能变化。`,
   }))
-  if (pages > 1) {
-    actions.push({ id: `${picker.prefix}-next`, label: `${picker.next ? "下一页" : "回首页"} ${page + 1}/${pages}` })
+  if (grouped) {
+    windows.push({ name: "选择线路", display: `${pageLabel} · 本页 ${rangeLabel(offset, rows.length)} 号`, aside: true })
+    actions.push({ id: `${picker.prefix}-list`, label: "返回列表" })
+  } else {
+    actions.push({ id: "route-back", label: "返回" })
   }
-  actions.push({ id: "route-back", label: "返回" })
-  windows.push({ name: "选择线路", display: `第 ${page + 1}/${pages} 页 · 共 ${targets.length} 条可选线路`, aside: true })
   return { windows, actions, picking: true }
 }
 
