@@ -35,6 +35,11 @@ function priceLabel(route) {
   return ` ${route.rate}${route.peak ? " · 分时" : ""}`
 }
 
+// Magpie clips the value to one column. Keep the price and group ID in the title.
+function routeWindow(prefix, route) {
+  return { name: `${prefix} ·${priceLabel(route)}${route.tag}`, display: route.name, aside: true }
+}
+
 function label(route, prefix = "") {
   const suffix = route.tag + priceLabel(route)
   // Magpie truncates labels at 40 UTF-16 units. Keep the group ID and price intact.
@@ -80,7 +85,9 @@ export function routeCard(snapshot, picker) {
   }
   const { current, targets } = lines(snapshot)
   const tail = keyTail(snapshot.currentKey)
-  const windows = [{ name: "当前线路", display: `${detail(current)} · 尾号 ${tail}`, aside: true }]
+  const windows = [picker && targets.length
+    ? routeWindow("当前线路", current)
+    : { name: "当前线路", display: `${detail(current)} · 尾号 ${tail}`, aside: true }]
   if (!targets.length) return { windows, actions: [manageKeys] }
   if (!picker) return { windows, actions: [{ id: "route-open", label: "切换线路" }] }
 
@@ -108,7 +115,7 @@ export function routeCard(snapshot, picker) {
   if (browsing) {
     windows.push({ name: "可选线路", display: `${pageLabel} · 共 ${targets.length} 条`, aside: true })
     for (const [index, route] of rows.entries()) {
-      windows.push({ name: String(index + 1), display: label(route), aside: true })
+      windows.push(routeWindow(index + 1, route))
     }
     const actions = picker.ranges.map(start => ({
       id: `${picker.prefix}-range-${start}`,

@@ -123,7 +123,7 @@ function combinedSignal(signal, timeout) {
 export function siteClient({
   panelBase = "https://beiluoxi.xyz",
   baseUrl = "https://beiluoxi.top/v1",
-  userAgent = "magpie-beiluoxi/0.4.1",
+  userAgent = "magpie-beiluoxi/0.4.2",
   fetchImpl = globalThis.fetch,
 } = {}) {
   const panel = normalizeBase(panelBase)
@@ -241,7 +241,7 @@ export function siteClient({
       const validId = (Number.isSafeInteger(Number(data.id)) && Number(data.id) > 0) ||
         (typeof data.id === "string" && data.id.trim())
       if (!validId) throw new SiteError("北洛API 用户信息缺少有效 id", 502)
-      return { ...data, balance: data.balance == null ? 0 : amount(data.balance, "余额") }
+      return { ...data, balance: data.balance == null ? null : amount(data.balance, "余额") }
     },
     async groups(token, signal) {
       const data = await panelRequest("/groups/available", { token, signal })

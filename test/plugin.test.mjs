@@ -342,7 +342,7 @@ test("session parser rejects invalid refresh tokens and configuration has the ch
 test("package manifest exposes 北洛API as the Magpie display name", () => {
   const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"))
   assert.equal(pkg.name, "magpie-beiluoxi")
-  assert.equal(pkg.version, "0.4.1")
+  assert.equal(pkg.version, "0.4.2")
   assert.equal(pkg.magpie.name, "北洛API")
   assert.equal(pkg.repository.url, "git+https://github.com/Hal-Wang17/magpie-beiluoxi.git")
   assert.ok(pkg.files.includes("routing.mjs"))
@@ -360,7 +360,7 @@ test("current API key matching excludes inactive and expired keys", () => {
   assert.throws(() => findCurrentKey([{ key: "sk-current" }, { key: "sk-current" }], "sk-current"), /多条记录/)
 })
 
-function routeFixture({ modelError = false, id = 1 } = {}) {
+function routeFixture({ modelError = false, id = 1, balance = 1, progress = 1 } = {}) {
   const groups = [
     { id: 1, name: "默认", rate_multiplier: 1 },
     { id: 2, name: "低价", rate_multiplier: 0.8 },
@@ -385,7 +385,7 @@ function routeFixture({ modelError = false, id = 1 } = {}) {
     },
     "/api/v1/auth/me": (_url, request) => {
       if (!authorized(request)) return Response.json({ success: false, error: "expired" }, { status: 401 })
-      return ok({ id, email: `demo-${id}@example.test`, balance: 1 })
+      return ok({ id, email: `demo-${id}@example.test`, balance })
     },
     "/api/v1/groups/available": (_url, request) => {
       if (!authorized(request)) return Response.json({ success: false, error: "expired" }, { status: 401 })
@@ -408,7 +408,7 @@ function routeFixture({ modelError = false, id = 1 } = {}) {
     },
     "/api/v1/checkin/status": (_url, request) => {
       if (!authorized(request)) return Response.json({ success: false, error: "expired" }, { status: 401 })
-      return ok({ today: "2026-12-24", claimed: true, weekly_bonus: { progress: 1 } })
+      return ok({ today: "2026-12-24", claimed: true, weekly_bonus: { progress } })
     },
     "/v1/chat/completions": (_url, { headers, body }) => {
       assert.equal(headers.get("authorization"), "Bearer sk-current")
@@ -568,7 +568,27 @@ test("route labels distinguish duplicate and shortened names within Magpie's lim
   assert.deepEqual(fixture.updates, [])
 })
 
-test("six routes per page keep names and prices separate from navigation through the last page", async () => {
+test("route pairs start on a new row regardless of balance and weekly progress", async () => {
+  for (const account of [{}, { balance: 0, progress: 0 }, { balance: null }, { progress: null }, { balance: null, progress: null }]) {
+    const fixture = routeFixture(account)
+    fixture.groups.push(...Array.from({ length: 4 }, (_, i) => ({ id: i + 4, name: `分组${i + 4}`, rate_multiplier: 1 })))
+    const card = await openPicker(await fixture.plugin, fixture.record)
+    assert.deepEqual(card.windows.slice(0, 8).map(w => w.name), [
+      "当前线路 · ×1", "可选线路",
+      "1 · ×0.5", "2 · ×2",
+      "3 · ×1", "4 · ×1",
+      "5 · ×1", "6 · ×1",
+    ])
+    assert.deepEqual(card.windows.slice(8).map(w => w.name), [
+      ...(account.balance === null ? [] : ["账户余额"]),
+      "每日签到",
+      ...(account.progress === null ? [] : ["七日签到"]),
+    ])
+    if (account.balance === 0) assert.equal(card.windows[8].balance, 0)
+  }
+})
+
+test("37 routes keep full names and visible rates across six full pages and a single last entry", async () => {
   const fixture = routeFixture()
   const plugin = await fixture.plugin
   const getAuth = fixture.record
@@ -576,31 +596,34 @@ test("six routes per page keep names and prices separate from navigation through
   fixture.groups.push(
     { id: 365, name: "客服Pro-全模型专供不降智版超长分组", rate_multiplier: 0.12 },
     { id: 366, name: "GPT-Pro【企业】", rate_multiplier: 0.25 },
-    ...Array.from({ length: 34 }, (_, i) => ({ id: i + 5, name: `线路${i + 5}`, rate_multiplier: 1 })),
+    ...Array.from({ length: 33 }, (_, i) => ({ id: i + 5, name: `线路${i + 5}`, rate_multiplier: 1 })),
   )
   let card = await openPicker(plugin, getAuth)
   const first = card.actions[0]
   const seen = []
   for (let page = 1; page <= 7; page++) {
-    const header = card.windows.find(window => window.name === "可选线路")
-    assert.equal(header.display, `第 ${page}/7 页 · 共 38 条`)
-    const rows = card.windows.filter(window => /^[1-6]$/.test(window.name))
-    assert.equal(rows.length, page === 7 ? 2 : 6)
-    assert.deepEqual(rows.map(row => row.name), rows.map((_, i) => String(i + 1)))
+    assert.deepEqual(card.windows.slice(0, 2).map(w => w.name), ["当前线路 · ×1", "可选线路"])
+    assert.equal(card.windows[0].display, "默认")
+    assert.equal(card.windows[1].display, `第 ${page}/7 页 · 共 37 条`)
+    const rows = card.windows.filter(window => /^[1-6] · /.test(window.name))
+    assert.equal(rows.length, page === 7 ? 1 : 6)
+    assert.deepEqual(rows, card.windows.slice(2, 2 + rows.length))
+    assert.deepEqual(rows.map(row => Number(row.name[0])), rows.map((_, i) => i + 1))
     seen.push(...rows.map(row => row.display))
-    const labels = page === 7 ? ["选 1–2", "回首页", "返回"] : ["选 1–3", "选 4–6", "下一页", "返回"]
+    const labels = page === 7 ? ["选 1", "回首页", "返回"] : ["选 1–3", "选 4–6", "下一页", "返回"]
     assert.deepEqual(card.actions.map(button => button.label), labels)
     assert.ok(card.actions.every(button => !button.confirm))
     if (page === 1) {
-      assert.match(rows[2].display, /客服Pro.*… #365 ×0.12/)
-      assert.equal(rows[3].display, "GPT-Pro【企业】 ×0.25")
+      assert.deepEqual(rows.slice(0, 4).map(row => row.name), ["1 · ×0.5", "2 · ×2", "3 · ×0.12 #365", "4 · ×0.25"])
+      assert.equal(rows[2].display, "客服Pro-全模型专供不降智版超长分组")
+      assert.equal(rows[3].display, "GPT-Pro【企业】")
       await assert.rejects(() => click({ id: first.id.replace(/range-0$/, "0") }), /失效/)
     }
     await click(card.actions.at(-2))
     await assert.rejects(() => click(first), /失效/)
     card = await plugin.auth.usage(getAuth)
   }
-  assert.equal(new Set(seen).size, 38)
+  assert.deepEqual(seen, fixture.groups.slice(1).map(group => group.name))
   assert.notEqual(card.actions[0].id, first.id)
   assert.equal(card.actions[0].label, first.label)
   await click(card.actions.at(-1))

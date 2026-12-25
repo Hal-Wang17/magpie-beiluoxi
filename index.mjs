@@ -527,15 +527,17 @@ export const BeiluoxiPlugin = async (input, options = {}) => {
           groupSnapshot(current, context.signal).then(snapshot => ({ snapshot }), error => ({ error })),
         ])
         const card = accountCard(current, routeResult)
+        const accountWindows = [
+          ...(typeof profile.balance === "number" ? [{ name: "账户余额", balance: profile.balance, unit: "USD" }] : []),
+          { name: "每日签到", display: status ? statusMessage(status) : "暂时无法读取签到状态", aside: true },
+          ...checkinProgress(status),
+        ]
         return {
           user: profile.email || String(profile.id),
           plan: "北洛API",
-          windows: [
-            ...(typeof profile.balance === "number" ? [{ name: "账户余额", balance: profile.balance, unit: "USD" }] : []),
-            { name: "每日签到", display: status ? statusMessage(status) : "暂时无法读取签到状态", aside: true },
-            ...checkinProgress(status),
-            ...card.windows,
-          ],
+          // In Magpie's two-column grid the picker must start on a fresh row,
+          // even when the profile omits the balance or weekly progress.
+          windows: card.picking ? [...card.windows, ...accountWindows] : [...accountWindows, ...card.windows],
           actions: card.picking ? card.actions : [
             ...card.actions,
             { id: "checkin-now", label: "立即签到" },
